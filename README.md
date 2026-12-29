@@ -6,6 +6,8 @@ Runs natively on **Cloudflare Workers** (Hono + SQLite-backed Durable Objects) a
 
 **Live Public Demo:** https://nano402-edge.betatestermatt.workers.dev (includes both **Live Mainnet** `0.0001 XNO` demos and a free **Simulated Sandbox** mode, plus a live x402 v2 Protocol Inspector, **[WebNano Web / Mobile Wallet](https://webnano-wallet.betatestermatt.workers.dev)**, and [WebNano v0.1.1](https://github.com/TruckerMatt/webnano/releases/tag/v0.1.1) extension downloads).
 
+**Flagship App:** **[NanoPlace](https://nano-place.betatestermatt.workers.dev)** ([source](https://github.com/TruckerMatt/nano-place)) — a live `1000 × 1000` (1,000,000-pixel) feeless collaborative pixel canvas powered by Nano402, prepaid paint sessions, batch stamping (up to 25 px/TX), and Cloudflare SQLite Durable Objects + Hibernatable WebSockets.
+
 ---
 
 ## Why Nano (XNO)?
