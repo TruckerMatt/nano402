@@ -604,7 +604,13 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
             </div>
             <div id="intent-qr-wrap" class="hidden">
               <div class="qr-preview"><img id="intent-qr-img" alt="Top-up QR code" /></div>
+              <div class="row" style="margin-top:10px">
+                <a id="intent-wallet-link" class="btn-link small" href="#">Open in Nano Wallet</a>
+                <button id="btn-intent-webwallet" class="green small" type="button">Pay with WebNano Web</button>
+                <button id="btn-intent-copy-amt" class="secondary small" type="button">Copy Exact Amount</button>
+              </div>
               <div id="intent-qr-meta" style="font-size:11.5px;color:#cbd5e1;margin-top:6px;word-break:break-all"></div>
+              <div id="intent-poll-status" style="font-size:11.5px;color:#38bdf8;margin-top:4px"></div>
             </div>
             <input id="topup-hash" class="mono" type="text" placeholder="64-character confirmed Nano send block hash" />
             <div class="row">
@@ -1085,6 +1091,7 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
 
         state.intentToken = "";
         state.intentAmountRaw = "";
+        stopIntentAutoDetect();
         $("intent-qr-wrap").classList.add("hidden");
         refreshBalanceDisplay(false);
         loadWall();
@@ -1417,15 +1424,309 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
         }
       };
 
+      const SAFE_NANO_URI_RE =
+        /^nano:(?:nano|xrb)_[13][13-9a-km-uw-z]{59}\?amount=\d+$/;
+      const REJECTED_TOPUP_CODES = new Set([
+        "BLOCK_TOO_OLD",
+        "AMOUNT_MISMATCH",
+        "DESTINATION_MISMATCH",
+        "WRONG_SUBTYPE",
+        "BLOCK_REPLAY",
+        "INVALID_PROOF",
+        "BLOCK_MISMATCH",
+        "INSUFFICIENT_AMOUNT",
+        "TIMESTAMP_INVALID",
+      ]);
+
+      let intentPollTimer = null;
+      let intentPolling = false;
+      let topupSubmitting = false;
+      let intentExpiresAt = 0;
+      let intentCreatedAt = 0;
+      let intentPayTo = "";
+      let intentAmountXno = "";
+      let sentTopupProof = null;
+      let rejectedTopupHashes = new Set();
+      let intentPopup = null;
+      let intentPopupTimer = null;
+      let intentReqId = null;
+      let intentMsgHandler = null;
+
+      function detachIntentPopup() {
+        if (intentMsgHandler) {
+          window.removeEventListener("message", intentMsgHandler);
+          intentMsgHandler = null;
+        }
+        if (intentPopupTimer !== null) {
+          clearInterval(intentPopupTimer);
+          intentPopupTimer = null;
+        }
+        intentPopup = null;
+        intentReqId = null;
+      }
+
+      function onIntentVisibilityChange() {
+        if (document.visibilityState === "visible") {
+          void checkIntentPaymentPoll();
+        }
+      }
+
+      function stopIntentAutoDetect() {
+        detachIntentPopup();
+        if (intentPollTimer !== null) {
+          clearInterval(intentPollTimer);
+          intentPollTimer = null;
+        }
+        document.removeEventListener("visibilitychange", onIntentVisibilityChange);
+        intentPolling = false;
+        intentExpiresAt = 0;
+        intentCreatedAt = 0;
+        intentPayTo = "";
+        intentAmountXno = "";
+        sentTopupProof = null;
+        rejectedTopupHashes = new Set();
+        const ps = $("intent-poll-status");
+        if (ps) ps.textContent = "";
+        const wb = $("btn-intent-webwallet");
+        if (wb) {
+          wb.disabled = false;
+          wb.textContent = "Pay with WebNano Web";
+        }
+      }
+
+      async function submitTopupProof(proof) {
+        if (topupSubmitting || !state.intentToken) return;
+        const hash = String(proof.hash || "").trim().toUpperCase();
+        if (!HEX64_RE.test(hash)) {
+          setOutput($("sess-output"), "Invalid hash", "Enter a valid 64-character hex Nano send block hash.");
+          return;
+        }
+        topupSubmitting = true;
+        const ps = $("intent-poll-status");
+        const wb = $("btn-intent-webwallet");
+        const btnTopup = $("btn-topup");
+        btnTopup.disabled = true;
+        if (wb) wb.disabled = true;
+        if (ps) ps.textContent = "Verifying confirmed top-up on Nano ledger...";
+
+        const ep = endpoints();
+        const headers = { "Content-Type": "application/json" };
+        const tok = getToken();
+        if (tok) headers.Authorization = "Bearer " + tok;
+        const payload = {
+          hash,
+          intentToken: state.intentToken,
+          ...(proof.block ? { block: proof.block } : sentTopupProof && sentTopupProof.hash === hash && sentTopupProof.block ? { block: sentTopupProof.block } : {}),
+        };
+
+        try {
+          const res = await inspectedFetch(ep.topup, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(payload),
+          });
+          const data = await res.json();
+          if (res.ok && data.token) {
+            setToken(data.token);
+            state.intentToken = "";
+            state.intentAmountRaw = "";
+            stopIntentAutoDetect();
+            $("intent-qr-wrap").classList.add("hidden");
+            $("topup-hash").value = "";
+            updateBalanceUi(data.balanceRaw || "0");
+            $("sess-status").textContent = "Active session (" + data.sessionId + ")";
+          } else {
+            if (data && data.code && REJECTED_TOPUP_CODES.has(data.code)) {
+              rejectedTopupHashes.add(hash);
+            }
+            if (ps) {
+              ps.textContent = (data && data.error) || ("Verification failed (HTTP " + res.status + ")");
+            }
+          }
+          setOutput($("sess-output"), "POST " + ep.topup + " -> " + res.status, data);
+        } catch (err) {
+          if (ps) ps.textContent = "Network error while verifying — click Verify & Top Up to retry.";
+          setOutput($("sess-output"), "Top-up verify error", String(err && err.message || err));
+        } finally {
+          topupSubmitting = false;
+          btnTopup.disabled = false;
+          if (wb && state.intentToken) {
+            wb.textContent = sentTopupProof ? "Retry Verification (Already Paid)" : "Pay with WebNano Web";
+            wb.disabled = intentPopup !== null && !sentTopupProof;
+          }
+        }
+      }
+
+      async function checkIntentPaymentPoll() {
+        if (
+          state.mode !== "live" ||
+          !state.intentToken ||
+          !state.intentAmountRaw ||
+          intentPolling ||
+          topupSubmitting ||
+          sentTopupProof
+        ) {
+          return;
+        }
+        const nowSec = Math.floor(Date.now() / 1000);
+        if (intentExpiresAt && nowSec >= intentExpiresAt) {
+          stopIntentAutoDetect();
+          const ps = $("intent-poll-status");
+          if (ps) ps.textContent = "Top-up intent expired — create a new intent.";
+          return;
+        }
+        intentPolling = true;
+        try {
+          const url =
+            "/api/check-payment?amount=" +
+            encodeURIComponent(state.intentAmountRaw) +
+            "&since=" +
+            encodeURIComponent(String(intentCreatedAt || nowSec - 180));
+          const res = await fetch(url, { method: "GET" });
+          if (!res.ok) return;
+          const data = await res.json();
+          if (
+            data &&
+            data.found === true &&
+            typeof data.hash === "string" &&
+            HEX64_RE.test(data.hash) &&
+            !topupSubmitting &&
+            !sentTopupProof &&
+            state.intentToken
+          ) {
+            const hash = data.hash.trim().toUpperCase();
+            if (rejectedTopupHashes.has(hash)) return;
+            $("topup-hash").value = hash;
+            void submitTopupProof({ hash });
+          }
+        } catch {
+          // Ignore transient poll errors
+        } finally {
+          intentPolling = false;
+        }
+      }
+
+      function startIntentAutoDetect(data) {
+        stopIntentAutoDetect();
+        intentExpiresAt = Number(data.expiresAt) || Math.floor(Date.now() / 1000) + 300;
+        intentCreatedAt = Math.floor(Date.now() / 1000);
+        intentPayTo = data.payTo || "";
+        intentAmountXno = data.amountXno || "";
+        const ps = $("intent-poll-status");
+        if (ps) ps.textContent = "Listening for your top-up payment (auto-detects on return)...";
+        intentPollTimer = setInterval(() => {
+          void checkIntentPaymentPoll();
+        }, 3000);
+        document.addEventListener("visibilitychange", onIntentVisibilityChange);
+      }
+
       function showIntentQr(data) {
         const wrap = $("intent-qr-wrap");
         const img = $("intent-qr-img");
         const meta = $("intent-qr-meta");
+        const walletLink = $("intent-wallet-link");
         img.src = "/api/qr?uri=" + encodeURIComponent(data.nanoUri);
+        if (typeof data.nanoUri === "string" && SAFE_NANO_URI_RE.test(data.nanoUri)) {
+          walletLink.href = data.nanoUri;
+          walletLink.classList.remove("hidden");
+        } else {
+          walletLink.classList.add("hidden");
+        }
         meta.textContent =
           "Send EXACTLY " + data.amountXno + " XNO (" + data.amountRaw + " raw) to " + data.payTo;
         wrap.classList.remove("hidden");
+        startIntentAutoDetect(data);
       }
+
+      $("btn-intent-copy-amt").onclick = async () => {
+        if (!intentAmountXno) return;
+        try {
+          await navigator.clipboard.writeText(intentAmountXno);
+          $("btn-intent-copy-amt").textContent = "Copied!";
+          setTimeout(() => ($("btn-intent-copy-amt").textContent = "Copy Exact Amount"), 1500);
+        } catch {
+          $("btn-intent-copy-amt").textContent = "Failed";
+        }
+      };
+
+      $("btn-intent-webwallet").onclick = () => {
+        if (!state.intentToken || !state.intentAmountRaw || topupSubmitting) return;
+        // Never reopen wallet popup if payment was already broadcast — only retry verification.
+        if (sentTopupProof) {
+          void submitTopupProof(sentTopupProof);
+          return;
+        }
+        const webWalletBase = (window.NANO402_WEB_WALLET_URL || "${WEBNANO_WEB_WALLET_URL}").replace(/\\/+$/, "");
+        let webWalletOrigin = "";
+        try {
+          webWalletOrigin = new URL(webWalletBase).origin;
+        } catch {
+          return;
+        }
+
+        detachIntentPopup();
+        const reqBytes = new Uint8Array(12);
+        crypto.getRandomValues(reqBytes);
+        const reqId = Array.from(reqBytes, (b) => b.toString(16).padStart(2, "0")).join("");
+        intentReqId = reqId;
+
+        intentMsgHandler = (evt) => {
+          if (!state.intentToken) return;
+          if (evt.origin !== webWalletOrigin) return;
+          if (intentPopup && evt.source !== intentPopup) return;
+          const d = evt.data;
+          if (!d || d.type !== "webnano-pay-result" || d.reqId !== intentReqId) return;
+
+          detachIntentPopup();
+          const wb = $("btn-intent-webwallet");
+          if (d.ok === true && typeof d.hash === "string" && HEX64_RE.test(d.hash)) {
+            sentTopupProof = { hash: d.hash.trim().toUpperCase(), block: d.block };
+            $("topup-hash").value = sentTopupProof.hash;
+            wb.textContent = "Retry Verification (Already Paid)";
+            wb.disabled = false;
+            void submitTopupProof(sentTopupProof);
+            return;
+          }
+          wb.disabled = false;
+          const ps = $("intent-poll-status");
+          if (ps) ps.textContent = d.error || "WebNano Web payment cancelled.";
+        };
+
+        window.addEventListener("message", intentMsgHandler);
+        const params = new URLSearchParams({
+          action: "pay",
+          to: intentPayTo || cfg.merchantAddress,
+          amountRaw: state.intentAmountRaw,
+          memo: "Nano402 prepaid session top-up",
+          origin: window.location.origin,
+          reqId,
+        });
+        const popup = window.open(webWalletBase + "/?" + params.toString(), "webnano_topup", "width=440,height=720");
+        if (!popup) {
+          detachIntentPopup();
+          const ps = $("intent-poll-status");
+          if (ps) ps.textContent = "Popup blocked — tap Open in Nano Wallet or allow popups.";
+          return;
+        }
+        intentPopup = popup;
+        $("btn-intent-webwallet").disabled = true;
+        intentPopupTimer = setInterval(() => {
+          if (!intentPopup) return;
+          let isClosed = false;
+          try {
+            isClosed = intentPopup.closed === true;
+          } catch {
+            isClosed = false;
+          }
+          if (isClosed) {
+            detachIntentPopup();
+            if (state.intentToken && !topupSubmitting && !sentTopupProof) {
+              $("btn-intent-webwallet").disabled = false;
+              void checkIntentPaymentPoll();
+            }
+          }
+        }, 500);
+      };
 
       $("btn-topup-info").onclick = async () => {
         const ep = endpoints();
@@ -1437,13 +1738,22 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
         const ep = endpoints();
         const amountXno = $("topup-amount").value.trim() || "0.0005";
         const headers = { "Content-Type": "application/json" };
-        const tok = getToken();
+        let tok = getToken();
         if (tok) headers.Authorization = "Bearer " + tok;
-        const res = await inspectedFetch(ep.intent, {
+        let res = await inspectedFetch(ep.intent, {
           method: "POST",
           headers,
           body: JSON.stringify({ amountXno }),
         });
+        if (res.status === 401 && tok) {
+          setToken("");
+          tok = "";
+          res = await inspectedFetch(ep.intent, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ amountXno }),
+          });
+        }
         const data = await res.json();
         if (res.ok && data.intentToken) {
           state.intentToken = data.intentToken;
@@ -1453,27 +1763,9 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
         setOutput($("sess-output"), "POST " + ep.intent + " -> " + res.status, data);
       };
 
-      $("btn-topup").onclick = async () => {
-        const ep = endpoints();
+      $("btn-topup").onclick = () => {
         const hash = $("topup-hash").value.trim();
-        const headers = { "Content-Type": "application/json" };
-        const tok = getToken();
-        if (tok) headers.Authorization = "Bearer " + tok;
-        const res = await inspectedFetch(ep.topup, {
-          method: "POST",
-          headers,
-          body: JSON.stringify({ hash, intentToken: state.intentToken }),
-        });
-        const data = await res.json();
-        if (res.ok && data.token) {
-          setToken(data.token);
-          state.intentToken = "";
-          state.intentAmountRaw = "";
-          $("intent-qr-wrap").classList.add("hidden");
-          updateBalanceUi(data.balanceRaw || "0");
-          $("sess-status").textContent = "Active session (" + data.sessionId + ")";
-        }
-        setOutput($("sess-output"), "POST " + ep.topup + " -> " + res.status, data);
+        void submitTopupProof({ hash });
       };
 
       async function runMeteredCall() {
@@ -1514,6 +1806,7 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
         setToken("");
         state.intentToken = "";
         state.intentAmountRaw = "";
+        stopIntentAutoDetect();
         $("intent-qr-wrap").classList.add("hidden");
         updateBalanceUi("0");
         $("sess-latency").textContent = "—";
