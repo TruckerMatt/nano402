@@ -34,6 +34,16 @@ export interface Nano402Env {
   NANO402_LEDGER?: DurableObjectNamespace;
 }
 
+export interface Nano402PaymentContext {
+  method: "x402" | "session";
+  transaction?: string;
+  payer?: string;
+  amountRaw?: string;
+  network?: NanoNetwork;
+  sessionId?: string;
+  balanceRaw?: string;
+}
+
 export interface Nano402Config {
   priceXno: string;
   maxTimeoutSeconds?: number;
@@ -129,6 +139,16 @@ export function nano402(config: Nano402Config): MiddlewareHandler {
         );
         if (debitRes.ok) {
           c.header("X-Nano402-Balance-Raw", debitRes.balanceRaw);
+          (c as unknown as { set: (k: string, v: unknown) => void }).set(
+            "nano402Payment",
+            {
+              method: "session",
+              sessionId: verified.payload.sid,
+              balanceRaw: debitRes.balanceRaw,
+              amountRaw: requiredRaw.toString(),
+              network,
+            } satisfies Nano402PaymentContext
+          );
           return next();
         }
       }
@@ -418,6 +438,16 @@ export function nano402(config: Nano402Config): MiddlewareHandler {
       });
 
       c.header("PAYMENT-RESPONSE", settleResponseHeader);
+      (c as unknown as { set: (k: string, v: unknown) => void }).set(
+        "nano402Payment",
+        {
+          method: "x402",
+          transaction: verification.hash,
+          payer: verification.payer,
+          amountRaw: verification.amountRaw ?? expectedRawAmount.toString(),
+          network,
+        } satisfies Nano402PaymentContext
+      );
       return next();
     }
 

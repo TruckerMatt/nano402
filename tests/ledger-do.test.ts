@@ -2,7 +2,9 @@ import { describe, it, expect } from "vitest";
 import {
   InMemoryLedgerClient,
   Nano402Ledger,
+  addWallMessage,
   createDurableObjectLedgerClient,
+  listWallMessages,
 } from "../src/ledger-do";
 import { MERCHANT, PAYER, createFakeDurableObjectState } from "./fixtures";
 
@@ -314,5 +316,51 @@ describe("Nano402Ledger Durable Object & client wrapper", () => {
         )
       ).status
     ).toBe(400);
+  });
+
+  it("persists, sanitizes, validates, and caps wall messages at 25", async () => {
+    const { state } = createFakeDurableObjectState();
+    const ledger = new Nano402Ledger(state);
+    const ns = createNamespaceForLedger(ledger);
+
+    expect(await listWallMessages(ns)).toEqual([]);
+
+    // Rejects empty/whitespace and >140 chars
+    await expect(addWallMessage(ns, { text: "   \n\t  " })).rejects.toThrow(/between 1 and 140/i);
+    await expect(addWallMessage(ns, { text: "x".repeat(141) })).rejects.toThrow(/between 1 and 140/i);
+
+    // Rejects invalid transaction hash
+    await expect(
+      addWallMessage(ns, { text: "hello", transaction: "not-a-hash" })
+    ).rejects.toThrow(/64 hex/i);
+
+    // Strips control chars and defaults author to truncated payer
+    const added = await addWallMessage(ns, {
+      text: "Hello\x00\nworld!\tfrom nano",
+      author: "  Alice\n  ",
+      payer: PAYER,
+      transaction: HASH_A.toLowerCase(),
+      paidVia: "x402",
+      amountXno: "0.0001",
+    });
+    expect(added.message.text).toBe("Hello world! from nano");
+    expect(added.message.author).toBe("Alice");
+    expect(added.message.transaction).toBe(HASH_A);
+
+    const anon = await addWallMessage(ns, {
+      text: "Second post",
+      payer: PAYER,
+      paidVia: "session",
+    });
+    expect(anon.message.author).toContain("...");
+
+    // Cap at 25 newest messages
+    for (let i = 0; i < 30; i++) {
+      await addWallMessage(ns, { text: `msg-${i}` });
+    }
+    const all = await listWallMessages(ns);
+    expect(all).toHaveLength(25);
+    expect(all[0].text).toBe("msg-29");
+    expect(all[24].text).toBe("msg-5");
   });
 });

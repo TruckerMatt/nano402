@@ -4,6 +4,8 @@
 
 Runs natively on **Cloudflare Workers** (Hono + SQLite-backed Durable Objects) and **Express / Node.js**, with zero external crypto dependencies and full TypeScript support.
 
+**Live Public Demo:** https://nano402-edge.betatestermatt.workers.dev (includes both **Live Mainnet** `0.0001 XNO` demos and a free **Simulated Sandbox** mode, plus a live x402 v2 Protocol Inspector and [WebNano v0.1.0](https://github.com/TruckerMatt/webnano/releases/tag/v0.1.0) extension downloads).
+
 ---
 
 ## Why Nano (XNO)?

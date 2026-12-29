@@ -1,8 +1,17 @@
 import { describe, it, expect, afterEach } from "vitest";
+import { bytesToHex, nanoAddressToPublicKey } from "../src/blake2b";
 import app from "../src/index";
+import { Nano402Ledger } from "../src/ledger-do";
+import { SANDBOX_INITIAL_BALANCE_RAW } from "../src/sandbox-rpc";
 import { createNano402BrowserFetch, renderPaymentQrSvg } from "../src/widget";
-import { encodePaymentRequired, rawToXno, xnoToRaw } from "../src/x402";
-import { MERCHANT, OTHER } from "./fixtures";
+import {
+  decodePaymentRequired,
+  encodeBase64Json,
+  encodePaymentRequired,
+  rawToXno,
+  xnoToRaw,
+} from "../src/x402";
+import { MERCHANT, OTHER, createFakeDurableObjectState } from "./fixtures";
 
 function installMinimalDom() {
   const listeners = new Map<string, Array<(evt: unknown) => void>>();
@@ -292,6 +301,231 @@ describe("widget, QR endpoint, and demo page routes", () => {
       { ...env, MERCHANT_NANO_ADDRESS: "nano_invalid" }
     );
     expect(misconfigQr.status).toBe(500);
+  });
+
+  it("supports content negotiation on /, /api manifest, pre-payment wall validation, and isolated sandbox flows", async () => {
+    const ledgers = new Map<string, Nano402Ledger>();
+    const ns = {
+      idFromName: (name: string) => ({ name } as unknown as DurableObjectId),
+      get: (id: DurableObjectId) => {
+        const key = (id as unknown as { name: string }).name;
+        let ledger = ledgers.get(key);
+        if (!ledger) {
+          ledger = new Nano402Ledger(createFakeDurableObjectState().state);
+          ledgers.set(key, ledger);
+        }
+        return {
+          fetch: (input: RequestInfo | URL, init?: RequestInit) =>
+            ledger!.fetch(new Request(input, init)),
+        } as unknown as DurableObjectStub;
+      },
+    } as unknown as DurableObjectNamespace;
+
+    const env = {
+      NANO_RPC_URL: "https://rpc.nano.to",
+      MERCHANT_NANO_ADDRESS: MERCHANT,
+      SESSION_SECRET: "test-session-secret-32-bytes-long!!",
+      NANO402_LEDGER: ns,
+    };
+
+    // Content negotiation on / and /api
+    const htmlHome = await app.request(
+      "/",
+      { headers: { Accept: "text/html,application/xhtml+xml" } },
+      env
+    );
+    expect(htmlHome.status).toBe(200);
+    expect(htmlHome.headers.get("Content-Type")).toContain("text/html");
+    expect(htmlHome.headers.get("X-Frame-Options")).toBe("DENY");
+    expect(htmlHome.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(await htmlHome.text()).toContain("Simulated Sandbox");
+
+    const jsonHome = await app.request(
+      "/",
+      { headers: { Accept: "application/json" } },
+      env
+    );
+    expect(jsonHome.status).toBe(200);
+    const manifest = (await jsonHome.json()) as { endpoints: Record<string, string> };
+    expect(manifest.endpoints.wall).toContain("/api/wall");
+    expect(manifest.endpoints.sandboxPaid).toContain("/api/sandbox/paid");
+
+    const apiManifest = await app.request("/api", {}, env);
+    expect(apiManifest.status).toBe(200);
+
+    // Pre-payment validation rejects bad wall input with 400 BEFORE 402
+    const badWallEmpty = await app.request(
+      "/api/wall",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: "   " }),
+      },
+      env
+    );
+    expect(badWallEmpty.status).toBe(400);
+
+    const badWallLong = await app.request(
+      "/api/wall",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: "a".repeat(141) }),
+      },
+      env
+    );
+    expect(badWallLong.status).toBe(400);
+
+    const merchantPubKeyHex = bytesToHex(nanoAddressToPublicKey(MERCHANT)!, true);
+    let blockSeq = 1;
+    const makeSandboxBlock = (amountRaw: string) => {
+      const hexSeq = (blockSeq++).toString(16).padStart(64, "0").toUpperCase();
+      return {
+        type: "state" as const,
+        account: OTHER,
+        previous: hexSeq,
+        representative: OTHER,
+        balance: (SANDBOX_INITIAL_BALANCE_RAW - BigInt(amountRaw)).toString(),
+        link: merchantPubKeyHex,
+        signature: hexSeq.repeat(2),
+        work: "0000000000000000",
+      };
+    };
+
+    // Sandbox GET /api/sandbox/paid full x402 v2 flow
+    const s402 = await app.request("/api/sandbox/paid", {}, env);
+    expect(s402.status).toBe(402);
+    const pr = decodePaymentRequired(s402.headers.get("PAYMENT-REQUIRED")!);
+    expect(pr.ok).toBe(true);
+    if (!pr.ok) return;
+    expect(pr.value.accepts[0].network).toBe("nano:test");
+
+    const sPaid = await app.request(
+      "/api/sandbox/paid",
+      {
+        headers: {
+          "PAYMENT-SIGNATURE": encodeBase64Json({
+            x402Version: 2,
+            accepted: pr.value.accepts[0],
+            payload: {
+              block: makeSandboxBlock(pr.value.accepts[0].amount),
+              challengeId: pr.value.accepts[0].extra?.challengeId,
+            },
+            resource: pr.value.resource,
+          }),
+        },
+      },
+      env
+    );
+    expect(sPaid.status).toBe(200);
+    expect(((await sPaid.json()) as { mode: string }).mode).toBe("sandbox");
+
+    // Sandbox POST /api/sandbox/wall full x402 v2 flow (isolated from live wall)
+    const w402 = await app.request(
+      "/api/sandbox/wall",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ author: "Tester", text: "Hello sandbox!" }),
+      },
+      env
+    );
+    expect(w402.status).toBe(402);
+    const wPr = decodePaymentRequired(w402.headers.get("PAYMENT-REQUIRED")!);
+    expect(wPr.ok).toBe(true);
+    if (!wPr.ok) return;
+
+    const wPosted = await app.request(
+      "/api/sandbox/wall",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "PAYMENT-SIGNATURE": encodeBase64Json({
+            x402Version: 2,
+            accepted: wPr.value.accepts[0],
+            payload: {
+              block: makeSandboxBlock(wPr.value.accepts[0].amount),
+              challengeId: wPr.value.accepts[0].extra?.challengeId,
+            },
+            resource: wPr.value.resource,
+          }),
+        },
+        body: JSON.stringify({ author: "Tester", text: "Hello sandbox!" }),
+      },
+      env
+    );
+    expect(wPosted.status).toBe(201);
+
+    const sandboxWallList = (await (
+      await app.request("/api/sandbox/wall", {}, env)
+    ).json()) as { messages: Array<{ text: string }> };
+    expect(sandboxWallList.messages).toHaveLength(1);
+    expect(sandboxWallList.messages[0].text).toBe("Hello sandbox!");
+
+    // Live wall MUST still be empty (separate DO instance)
+    const liveWallList = (await (
+      await app.request("/api/wall", {}, env)
+    ).json()) as { messages: Array<{ text: string }> };
+    expect(liveWallList.messages).toHaveLength(0);
+
+    // Sandbox session top-up & cryptographic isolation from live routes
+    const intentRes = await app.request(
+      "/api/sandbox/sessions/topup/intent",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ amountXno: "0.0003" }),
+      },
+      env
+    );
+    expect(intentRes.status).toBe(200);
+    const intent = (await intentRes.json()) as {
+      intentToken: string;
+      amountRaw: string;
+      network: string;
+    };
+    expect(intent.network).toBe("nano:test");
+
+    const topupRes = await app.request(
+      "/api/sandbox/sessions/topup",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          block: makeSandboxBlock(intent.amountRaw),
+          intentToken: intent.intentToken,
+        }),
+      },
+      env
+    );
+    expect(topupRes.status).toBe(200);
+    const topup = (await topupRes.json()) as { token: string; balanceRaw: string };
+    expect(topup.token).toBeTruthy();
+
+    // Works on sandbox /paid
+    const meteredSandbox = await app.request(
+      "/api/sandbox/paid",
+      { headers: { Authorization: `Bearer ${topup.token}` } },
+      env
+    );
+    expect(meteredSandbox.status).toBe(200);
+    expect(meteredSandbox.headers.get("X-Nano402-Balance-Raw")).toBeTruthy();
+
+    // CRITICAL: Sandbox Bearer token MUST be rejected by live /api/sessions/balance and live /api/paid!
+    const liveBalWithSandboxTok = await app.request(
+      "/api/sessions/balance",
+      { headers: { Authorization: `Bearer ${topup.token}` } },
+      env
+    );
+    expect(liveBalWithSandboxTok.status).toBe(401);
+
+    const livePaidWithSandboxTok = await app.request(
+      "/api/paid",
+      { headers: { Authorization: `Bearer ${topup.token}` } },
+      env
+    );
+    expect(livePaidWithSandboxTok.status).toBe(402);
   });
 
   it("integrates with window.nano (1-click button and autoPayWithWebNano)", async () => {

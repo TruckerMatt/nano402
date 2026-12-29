@@ -5,6 +5,7 @@ export * from "./rpc";
 export * from "./session";
 export * from "./ledger-do";
 export * from "./middleware";
+export type { Nano402PaymentContext } from "./middleware";
 export * from "./sessions-routes";
 export * from "./client";
 export * from "./adapters/express";

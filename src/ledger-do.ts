@@ -132,6 +132,41 @@ export interface CreditFromBlockResult {
   error?: string;
 }
 
+export interface WallMessage {
+  id: string;
+  author: string;
+  text: string;
+  transaction?: string;
+  payer?: string;
+  paidVia: "x402" | "session";
+  amountXno: string;
+  createdAt: number;
+}
+
+export interface AddWallMessageInput {
+  text: string;
+  author?: string;
+  transaction?: string;
+  payer?: string;
+  paidVia?: "x402" | "session";
+  amountXno?: string;
+}
+
+const WALL_STORAGE_KEY = "wall:messages";
+const WALL_MAX_MESSAGES = 25;
+const WALL_MAX_TEXT_LENGTH = 140;
+const WALL_MAX_AUTHOR_LENGTH = 32;
+const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]/g;
+
+function sanitizeWallText(raw: string): string {
+  return raw.replace(CONTROL_CHARS_RE, " ").replace(/\s+/g, " ").trim();
+}
+
+function truncateNanoAddress(address: string): string {
+  if (address.length <= 16) return address;
+  return `${address.slice(0, 10)}...${address.slice(-6)}`;
+}
+
 export interface LedgerClient {
   issueChallenge(input: IssueChallengeInput): Promise<ChallengeRecord>;
   verifyChallenge(input: VerifyChallengeInput): Promise<VerifyChallengeResult>;
@@ -803,6 +838,84 @@ export class Nano402Ledger implements DurableObject {
       return Response.json({ balanceRaw: current });
     }
 
+    if (url.pathname === "/wall/list") {
+      const messages =
+        (await this.state.storage.get<WallMessage[]>(WALL_STORAGE_KEY)) ?? [];
+      return Response.json({ messages });
+    }
+
+    if (url.pathname === "/wall/add") {
+      return this.runTxn(async (txn) => {
+        const rawText = typeof body.text === "string" ? body.text : "";
+        const text = sanitizeWallText(rawText);
+        if (text.length < 1 || text.length > WALL_MAX_TEXT_LENGTH) {
+          return Response.json(
+            {
+              error: `Message text must be between 1 and ${WALL_MAX_TEXT_LENGTH} characters`,
+            },
+            { status: 400 }
+          );
+        }
+
+        const payer =
+          typeof body.payer === "string" && body.payer.trim().length > 0
+            ? normalizeNanoAddress(body.payer.trim())
+            : undefined;
+
+        const rawAuthor = typeof body.author === "string" ? body.author : "";
+        const cleanAuthor = sanitizeWallText(rawAuthor).slice(
+          0,
+          WALL_MAX_AUTHOR_LENGTH
+        );
+        const author =
+          cleanAuthor.length > 0
+            ? cleanAuthor
+            : payer
+              ? truncateNanoAddress(payer)
+              : "Anonymous";
+
+        let transaction: string | undefined;
+        if (
+          typeof body.transaction === "string" &&
+          body.transaction.trim().length > 0
+        ) {
+          const tx = body.transaction.trim().toUpperCase();
+          if (!isValidBlockHash(tx)) {
+            return Response.json(
+              { error: "Invalid transaction hash (expected 64 hex characters)" },
+              { status: 400 }
+            );
+          }
+          transaction = tx;
+        }
+
+        const paidVia: "x402" | "session" =
+          body.paidVia === "session" ? "session" : "x402";
+        const amountXno =
+          typeof body.amountXno === "string" && body.amountXno.trim().length > 0
+            ? body.amountXno.trim().slice(0, 32)
+            : "0.0001";
+
+        const message: WallMessage = {
+          id: generateChallengeId(),
+          author,
+          text,
+          ...(transaction ? { transaction } : {}),
+          ...(payer ? { payer } : {}),
+          paidVia,
+          amountXno,
+          createdAt: Math.floor(Date.now() / 1000),
+        };
+
+        const existing =
+          (await txn.get<WallMessage[]>(WALL_STORAGE_KEY)) ?? [];
+        const messages = [message, ...existing].slice(0, WALL_MAX_MESSAGES);
+        await txn.put(WALL_STORAGE_KEY, messages);
+
+        return Response.json({ message, messages }, { status: 201 });
+      });
+    }
+
     return Response.json({ error: "Not found" }, { status: 404 });
   }
 }
@@ -918,6 +1031,49 @@ export function createDurableObjectLedgerClient(
       return { balanceRaw: String(data.balanceRaw ?? "0") };
     },
   };
+}
+
+export async function listWallMessages(
+  namespace: DurableObjectNamespace,
+  name = "global"
+): Promise<WallMessage[]> {
+  const stub = namespace.get(namespace.idFromName(name));
+  const res = await stub.fetch("https://ledger/wall/list", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({}),
+  });
+  if (!res.ok) {
+    throw new Error(`Failed to list wall messages (HTTP ${res.status})`);
+  }
+  const data = (await res.json()) as { messages?: WallMessage[] };
+  return Array.isArray(data.messages) ? data.messages : [];
+}
+
+export async function addWallMessage(
+  namespace: DurableObjectNamespace,
+  input: AddWallMessageInput,
+  name = "global"
+): Promise<{ message: WallMessage; messages: WallMessage[] }> {
+  const stub = namespace.get(namespace.idFromName(name));
+  const res = await stub.fetch("https://ledger/wall/add", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  const data = (await res.json()) as {
+    error?: string;
+    message?: WallMessage;
+    messages?: WallMessage[];
+  };
+  if (!res.ok || !data.message || !Array.isArray(data.messages)) {
+    throw new Error(
+      typeof data.error === "string"
+        ? data.error
+        : `Failed to add wall message (HTTP ${res.status})`
+    );
+  }
+  return { message: data.message, messages: data.messages };
 }
 
 export class InMemoryLedgerClient implements LedgerClient {
