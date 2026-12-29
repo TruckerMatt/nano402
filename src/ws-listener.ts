@@ -116,7 +116,7 @@ export function watchAccountConfirmations(
       }
     };
 
-    socket.onmessage = (evt) => {
+    socket.onmessage = async (evt) => {
       if (closed) return;
       let msg: {
         topic?: string;
@@ -134,7 +134,20 @@ export function watchAccountConfirmations(
       };
 
       try {
-        msg = JSON.parse(String(evt.data));
+        let rawText: string;
+        if (typeof evt.data === "string") {
+          rawText = evt.data;
+        } else if (typeof Blob !== "undefined" && evt.data instanceof Blob) {
+          rawText = await evt.data.text();
+          if (closed) return;
+        } else if (evt.data instanceof ArrayBuffer) {
+          rawText = new TextDecoder().decode(evt.data);
+        } else if (ArrayBuffer.isView(evt.data)) {
+          rawText = new TextDecoder().decode(evt.data);
+        } else {
+          rawText = String(evt.data);
+        }
+        msg = JSON.parse(rawText);
       } catch (err) {
         options.onError?.(err);
         return;

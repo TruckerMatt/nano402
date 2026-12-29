@@ -8,7 +8,7 @@ class FakeWebSocket {
   sent: string[] = [];
   closed = false;
   onopen: (() => void) | null = null;
-  onmessage: ((evt: { data: string }) => void) | null = null;
+  onmessage: ((evt: { data: unknown }) => unknown) | null = null;
   onerror: ((evt: unknown) => void) | null = null;
   onclose: (() => void) | null = null;
 
@@ -31,8 +31,8 @@ class FakeWebSocket {
     this.onopen?.();
   }
 
-  simulateMessage(data: string) {
-    this.onmessage?.({ data });
+  simulateMessage(data: unknown) {
+    return this.onmessage?.({ data });
   }
 }
 
@@ -161,5 +161,77 @@ describe("watchAccountConfirmations", () => {
     expect(ws2.onclose).toBeNull();
     vi.advanceTimersByTime(60_000);
     expect(FakeWebSocket.instances).toHaveLength(2);
+  });
+
+  it("decodes binary Blob and ArrayBuffer confirmation frames (e.g. wss://ws.nano.to)", async () => {
+    const events: Array<{ hash: string; amount: bigint }> = [];
+    const stop = watchAccountConfirmations(
+      "wss://ws.nano.to",
+      MERCHANT,
+      (hash, amountRaw) => {
+        events.push({ hash, amount: amountRaw });
+      },
+      {
+        WebSocketImpl: FakeWebSocket as unknown as typeof WebSocket,
+        pingIntervalMs: 0,
+      }
+    );
+
+    const ws = FakeWebSocket.instances[0];
+    ws.simulateOpen();
+
+    const makeFrame = (hashChar: string, amount: string) =>
+      JSON.stringify({
+        topic: "confirmation",
+        message: {
+          hash: hashChar.repeat(64),
+          amount,
+          block: {
+            account: OTHER,
+            subtype: "send",
+            link_as_account: MERCHANT,
+          },
+        },
+      });
+
+    // Blob frame (matches wss://ws.nano.to)
+    await ws.simulateMessage(
+      new Blob([makeFrame("e", "123")], { type: "application/json" })
+    );
+
+    // ArrayBuffer frame
+    const encoded = new TextEncoder().encode(makeFrame("f", "456"));
+    await ws.simulateMessage(encoded.buffer);
+
+    // Typed array view frame
+    await ws.simulateMessage(new TextEncoder().encode(makeFrame("1", "789")));
+
+    expect(events).toEqual([
+      { hash: "E".repeat(64), amount: 123n },
+      { hash: "F".repeat(64), amount: 456n },
+      { hash: "1".repeat(64), amount: 789n },
+    ]);
+
+    stop();
+
+    // Closing while a Blob frame is decoding must not trigger onConfirmed
+    const lateEvents: string[] = [];
+    const stop2 = watchAccountConfirmations(
+      "wss://ws.nano.to",
+      MERCHANT,
+      (hash) => {
+        lateEvents.push(hash);
+      },
+      {
+        WebSocketImpl: FakeWebSocket as unknown as typeof WebSocket,
+        pingIntervalMs: 0,
+      }
+    );
+    const ws2 = FakeWebSocket.instances[1];
+    ws2.simulateOpen();
+    const pending = ws2.simulateMessage(new Blob([makeFrame("2", "111")]));
+    stop2();
+    await pending;
+    expect(lateEvents).toEqual([]);
   });
 });

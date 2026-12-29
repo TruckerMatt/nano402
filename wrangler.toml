@@ -6,8 +6,8 @@ compatibility_date = "2025-01-01"
 NANO_RPC_URL = "https://rpc.nano.to"
 # Set NANO_RPC_MODE = "mock" for local offline testing without a live Nano RPC.
 NANO_RPC_MODE = "live"
-# Optional: WebSocket confirmation endpoint for the live browser widget modal.
-# NANO_WS_URL = "wss://rpc.nano.to/ws"
+# WebSocket confirmation endpoint for the live browser widget modal.
+NANO_WS_URL = "wss://ws.nano.to"
 NANO_NETWORK = "nano:mainnet"
 # Replace with your own Nano merchant address before deploying.
 MERCHANT_NANO_ADDRESS = "nano_1b5ggqf3bue5urkm3k6xh9a5iwz6jsqi5d8kd3br5h1gomrmbjofn4a7e11d"
