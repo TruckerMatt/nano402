@@ -636,7 +636,7 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
     window.NANO402_CONFIG = ${safeJsonForScript(config)};
     window.NANO402_POLL_URL = "/api/check-payment";
   </script>
-  <script src="/nano402-widget.js"></script>
+  <script src="/nano402-widget.js?v=2"></script>
   <script>
     (function () {
       const cfg = window.NANO402_CONFIG;

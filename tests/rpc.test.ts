@@ -126,4 +126,36 @@ describe("HttpNanoRpcClient", () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it("falls back across comma-separated RPC URLs on HTTP 429 or network error", async () => {
+    const called: string[] = [];
+    const client = new HttpNanoRpcClient(
+      "https://rpc1.example.test, https://rpc2.example.test, https://rpc3.example.test",
+      {
+        fetchImpl: async (url) => {
+          const u = String(url);
+          called.push(u);
+          if (u.includes("rpc1")) {
+            return new Response(JSON.stringify({ error: "Rate limited" }), {
+              status: 429,
+            });
+          }
+          if (u.includes("rpc2")) {
+            throw new Error("Connection reset");
+          }
+          return new Response(JSON.stringify({ confirmed: "true" }), {
+            status: 200,
+          });
+        },
+      }
+    );
+
+    const res = await client.blockInfo("A".repeat(64));
+    expect(res.confirmed).toBe("true");
+    expect(called).toEqual([
+      "https://rpc1.example.test",
+      "https://rpc2.example.test",
+      "https://rpc3.example.test",
+    ]);
+  });
 });

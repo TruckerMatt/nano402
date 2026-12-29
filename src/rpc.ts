@@ -55,14 +55,22 @@ export function sanitizeCanonicalStateBlock(
 }
 
 export class HttpNanoRpcClient implements NanoRpcClient {
+  private readonly rpcUrls: string[];
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
   private readonly headers: Record<string, string>;
 
   constructor(
-    private readonly rpcUrl: string,
+    rpcUrl: string,
     options: HttpNanoRpcClientOptions = {}
   ) {
+    this.rpcUrls = rpcUrl
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    if (this.rpcUrls.length === 0) {
+      this.rpcUrls = [rpcUrl];
+    }
     this.fetchImpl =
       options.fetchImpl ?? ((input, init) => fetch(input, init));
     this.timeoutMs = options.timeoutMs ?? 8000;
@@ -72,55 +80,70 @@ export class HttpNanoRpcClient implements NanoRpcClient {
   private async postJson<T extends { error?: string }>(
     body: Record<string, unknown>
   ): Promise<T> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    let lastError = "RPC request failed";
 
-    try {
-      const res = await this.fetchImpl(this.rpcUrl, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...this.headers,
-        },
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      });
+    for (let i = 0; i < this.rpcUrls.length; i++) {
+      const targetUrl = this.rpcUrls[i];
+      const hasFallback = i < this.rpcUrls.length - 1;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
 
-      let data: unknown;
       try {
-        data = await res.json();
-      } catch {
-        return {
-          error: `RPC returned invalid JSON (HTTP ${res.status})`,
-        } as T;
-      }
+        const res = await this.fetchImpl(targetUrl, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...this.headers,
+          },
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        });
 
-      if (!res.ok) {
-        const rpcErr =
-          typeof data === "object" &&
-          data !== null &&
-          "error" in data &&
-          typeof (data as { error?: unknown }).error === "string"
-            ? (data as { error: string }).error
-            : `RPC request failed with HTTP ${res.status}`;
-        return { error: rpcErr } as T;
-      }
+        let data: unknown;
+        try {
+          data = await res.json();
+        } catch {
+          lastError = `RPC returned invalid JSON (HTTP ${res.status})`;
+          if (hasFallback) continue;
+          return { error: lastError } as T;
+        }
 
-      if (typeof data !== "object" || data === null || Array.isArray(data)) {
-        return { error: "RPC returned non-object response" } as T;
-      }
+        if (!res.ok) {
+          const rpcErr =
+            typeof data === "object" &&
+            data !== null &&
+            "error" in data &&
+            typeof (data as { error?: unknown }).error === "string"
+              ? (data as { error: string }).error
+              : `RPC request failed with HTTP ${res.status}`;
+          lastError = rpcErr;
+          if (hasFallback && (res.status === 429 || res.status >= 500)) {
+            continue;
+          }
+          return { error: rpcErr } as T;
+        }
 
-      return data as T;
-    } catch (err) {
-      if (err instanceof Error && err.name === "AbortError") {
-        return { error: `RPC request timed out after ${this.timeoutMs}ms` } as T;
+        if (typeof data !== "object" || data === null || Array.isArray(data)) {
+          lastError = "RPC returned non-object response";
+          if (hasFallback) continue;
+          return { error: lastError } as T;
+        }
+
+        return data as T;
+      } catch (err) {
+        if (err instanceof Error && err.name === "AbortError") {
+          lastError = `RPC request timed out after ${this.timeoutMs}ms`;
+        } else {
+          lastError = err instanceof Error ? err.message : "RPC network error";
+        }
+        if (hasFallback) continue;
+        return { error: lastError } as T;
+      } finally {
+        clearTimeout(timer);
       }
-      return {
-        error: err instanceof Error ? err.message : "RPC network error",
-      } as T;
-    } finally {
-      clearTimeout(timer);
     }
+
+    return { error: lastError } as T;
   }
 
   async process(

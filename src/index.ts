@@ -193,7 +193,7 @@ app.get("/nano402-widget.js", (c) => {
     status: 200,
     headers: {
       "Content-Type": "application/javascript; charset=utf-8",
-      "Cache-Control": "public, max-age=300",
+      "Cache-Control": "no-cache",
       "X-Content-Type-Options": "nosniff",
     },
   });
@@ -261,24 +261,31 @@ async function postNanoRpc(
   body: Record<string, unknown>,
   timeoutMs = 6000
 ): Promise<Record<string, unknown> | null> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(rpcUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    });
-    if (!res.ok) return null;
-    const data: unknown = await res.json();
-    if (!data || typeof data !== "object" || Array.isArray(data)) return null;
-    return data as Record<string, unknown>;
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
+  const urls = rpcUrl
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  for (const targetUrl of urls) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(targetUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      if (!res.ok) continue;
+      const data: unknown = await res.json();
+      if (!data || typeof data !== "object" || Array.isArray(data)) continue;
+      return data as Record<string, unknown>;
+    } catch {
+      continue;
+    } finally {
+      clearTimeout(timer);
+    }
   }
+  return null;
 }
 
 app.get("/api/check-payment", async (c) => {

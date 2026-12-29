@@ -3,7 +3,7 @@ main = "src/index.ts"
 compatibility_date = "2025-01-01"
 
 [vars]
-NANO_RPC_URL = "https://rpc.nano.to"
+NANO_RPC_URL = "https://rainstorm.city/api,https://app.natrium.io/api,https://rpc.nano.to"
 # Set NANO_RPC_MODE = "mock" for local offline testing without a live Nano RPC.
 NANO_RPC_MODE = "live"
 # WebSocket confirmation endpoint for the live browser widget modal.
