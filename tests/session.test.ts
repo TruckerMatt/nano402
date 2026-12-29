@@ -104,6 +104,20 @@ describe("stateless HMAC challenge tokens & unique invoice amounts", () => {
     expect(seen.size).toBe(20);
   });
 
+  it("generates wallet-safe 6-decimal unique invoice amounts", () => {
+    const base = 10n ** 26n; // 0.0001 XNO
+    const unit = 10n ** 24n; // 0.000001 XNO
+    const seen = new Set<string>();
+    for (let i = 0; i < 40; i++) {
+      const amt = generateUniqueInvoiceAmount(base, "wallet");
+      expect(amt >= base + unit).toBe(true);
+      expect(amt <= base + 99n * unit).toBe(true);
+      expect((amt - base) % unit).toBe(0n);
+      seen.add(amt.toString());
+    }
+    expect(seen.size).toBeGreaterThan(10);
+  });
+
   it("domain-separates challenge tokens from session tokens and validates bindings", async () => {
     const now = 1700000000;
     const chalToken = await signChallengeToken(

@@ -528,6 +528,132 @@ describe("widget, QR endpoint, and demo page routes", () => {
     expect(livePaidWithSandboxTok.status).toBe(402);
   });
 
+  it("supports GET /api/check-payment across receivable, self-send, and receive blocks", async () => {
+    const ledger = new Nano402Ledger(createFakeDurableObjectState().state);
+    const ns = {
+      idFromName: () => ({} as DurableObjectId),
+      get: () =>
+        ({
+          fetch: (input: RequestInfo | URL, init?: RequestInit) =>
+            ledger.fetch(new Request(input, init)),
+        }) as unknown as DurableObjectStub,
+    } as unknown as DurableObjectNamespace;
+
+    const env = {
+      NANO_RPC_URL: "https://rpc.mock.test",
+      MERCHANT_NANO_ADDRESS: MERCHANT,
+      SESSION_SECRET: "check-payment-secret-32-bytes!!!!",
+      NANO402_LEDGER: ns,
+    };
+
+    // Rejects invalid amount with 400
+    expect(
+      (await app.request("/api/check-payment?amount=abc", {}, env)).status
+    ).toBe(400);
+    expect(
+      (await app.request("/api/check-payment?amount=0", {}, env)).status
+    ).toBe(400);
+
+    const origFetch = globalThis.fetch;
+    const targetAmount = "147000000000000000000000000";
+    const sendHashRec = "1".repeat(64);
+    const sendHashSelf = "2".repeat(64);
+    const receiveHash = "3".repeat(64);
+    const sendHashLinked = "4".repeat(64);
+    let scenario: "receivable" | "self" | "receive" = "receivable";
+
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        action?: string;
+        hash?: string;
+      };
+      if (body.action === "receivable") {
+        if (scenario === "receivable") {
+          return new Response(
+            JSON.stringify({
+              blocks: { [sendHashRec]: { amount: targetAmount, source: OTHER } },
+            })
+          );
+        }
+        return new Response(JSON.stringify({ blocks: [] }));
+      }
+      if (body.action === "account_history") {
+        const now = Math.floor(Date.now() / 1000);
+        if (scenario === "self") {
+          return new Response(
+            JSON.stringify({
+              history: [
+                {
+                  type: "send",
+                  account: MERCHANT,
+                  amount: targetAmount,
+                  local_timestamp: String(now),
+                  hash: sendHashSelf,
+                },
+              ],
+            })
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            history: [
+              {
+                type: "receive",
+                account: OTHER,
+                amount: targetAmount,
+                local_timestamp: String(now),
+                hash: receiveHash,
+              },
+            ],
+          })
+        );
+      }
+      if (body.action === "block_info" && body.hash === receiveHash) {
+        return new Response(
+          JSON.stringify({ contents: { link: sendHashLinked } })
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      // 1. Finds receivable send block
+      const r1 = await app.request(
+        `/api/check-payment?amount=${targetAmount}`,
+        {},
+        env
+      );
+      expect(r1.status).toBe(200);
+      expect(await r1.json()).toEqual({ found: true, hash: sendHashRec });
+
+      // Claiming that block makes check-payment skip it
+      await ledger.fetch(
+        new Request("https://ledger/claim-block", {
+          method: "POST",
+          body: JSON.stringify({ hash: sendHashRec }),
+        })
+      );
+      scenario = "self";
+      const r2 = await app.request(
+        `/api/check-payment?amount=${targetAmount}`,
+        {},
+        env
+      );
+      expect(await r2.json()).toEqual({ found: true, hash: sendHashSelf });
+
+      // 3. Resolves receive block -> linked send block hash via block_info
+      scenario = "receive";
+      const r3 = await app.request(
+        `/api/check-payment?amount=${targetAmount}`,
+        {},
+        env
+      );
+      expect(await r3.json()).toEqual({ found: true, hash: sendHashLinked });
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
   it("integrates with window.nano (1-click button and autoPayWithWebNano)", async () => {
     const dom = installMinimalDom();
     restoreDom = dom.restore;

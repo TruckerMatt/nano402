@@ -3,6 +3,7 @@ import {
   generateUniqueInvoiceAmount,
   signChallengeToken,
   verifyChallengeToken,
+  type UniqueInvoiceMode,
 } from "./challenge";
 import {
   createDurableObjectLedgerClient,
@@ -51,8 +52,10 @@ export interface Nano402Config {
   mimeType?: string;
   requireConfirmed?: boolean;
   requireChallenge?: boolean;
-  /** Add a negligible unique raw offset (1..10^15 raw) to prevent WS front-running & collisions. Defaults to true. */
+  /** Add a negligible unique raw offset to prevent WS front-running & collisions. Defaults to true. */
   uniqueInvoiceAmount?: boolean;
+  /** "raw" adds 1..10^15 raw (best for automated/WebNano); "wallet" adds 0.000001..0.000099 XNO (6-decimal safe for Natrium). Defaults to "raw". */
+  uniqueInvoiceMode?: UniqueInvoiceMode;
   /** Reject blocks with missing or zero local_timestamp. Defaults to true. */
   strictTimestamp?: boolean;
   confirmTimeoutMs?: number;
@@ -91,6 +94,7 @@ export function nano402(config: Nano402Config): MiddlewareHandler {
   const requireConfirmed = config.requireConfirmed ?? true;
   const requireChallenge = config.requireChallenge ?? true;
   const uniqueInvoiceAmount = config.uniqueInvoiceAmount ?? true;
+  const uniqueInvoiceMode = config.uniqueInvoiceMode ?? "raw";
   const strictTimestamp = config.strictTimestamp ?? true;
   const confirmTimeoutMs = config.confirmTimeoutMs ?? 3000;
   const confirmPollIntervalMs = config.confirmPollIntervalMs ?? 250;
@@ -453,7 +457,7 @@ export function nano402(config: Nano402Config): MiddlewareHandler {
 
     // 3. Issue a fresh x402 v2 payment challenge
     const invoiceAmount = uniqueInvoiceAmount
-      ? generateUniqueInvoiceAmount(requiredRaw)
+      ? generateUniqueInvoiceAmount(requiredRaw, uniqueInvoiceMode)
       : requiredRaw;
     const expiresAt = requestReceivedAt + maxTimeoutSeconds;
 

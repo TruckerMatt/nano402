@@ -29,6 +29,8 @@ export interface WebNanoProvider {
 
 export interface Nano402WidgetOptions {
   wsUrl?: string;
+  /** Optional fallback endpoint returning { found: boolean, hash?: string } for mobile/Natrium resume. */
+  pollUrl?: string;
   fetchImpl?: typeof fetch;
   title?: string;
   /** Attempt window.nano.send() before opening the modal (great for auto-approved sites). Defaults to false. */
@@ -67,6 +69,16 @@ function isSafeWsUrl(url: string): boolean {
       return true;
     }
     return false;
+  } catch {
+    return false;
+  }
+}
+
+function isSafePollUrl(url: string): boolean {
+  if (url.startsWith("/") && !url.startsWith("//")) return true;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:";
   } catch {
     return false;
   }
@@ -173,6 +185,15 @@ export function createNano402BrowserFetch(
       windowWsUrl;
     const wsUrl = rawWsUrl && isSafeWsUrl(rawWsUrl) ? rawWsUrl : undefined;
 
+    const windowPollUrl =
+      typeof window !== "undefined"
+        ? ((window as unknown as { NANO402_POLL_URL?: string }).NANO402_POLL_URL ??
+          undefined)
+        : undefined;
+    const rawPollUrl = defaultOpts.pollUrl ?? windowPollUrl;
+    const pollUrl = rawPollUrl && isSafePollUrl(rawPollUrl) ? rawPollUrl : undefined;
+    const challengeSince = Math.max(0, expiresAt - accepted.maxTimeoutSeconds);
+
     const nanoUri = `nano:${encodeURIComponent(payTo)}?amount=${encodeURIComponent(amountRaw)}`;
     const qrSvg = renderPaymentQrSvg(nanoUri);
 
@@ -257,6 +278,8 @@ export function createNano402BrowserFetch(
       let expiredWhileAwaiting = false;
       let stopWs: (() => void) | null = null;
       let countdownTimer: ReturnType<typeof setInterval> | null = null;
+      let pollTimer: ReturnType<typeof setInterval> | null = null;
+      let polling = false;
 
       const modal = document.createElement("div");
       modal.setAttribute("role", "dialog");
@@ -274,7 +297,7 @@ export function createNano402BrowserFetch(
 
       const amountEl = document.createElement("p");
       amountEl.style.cssText =
-        "margin:0 0 12px;font-size:20px;font-weight:700;color:#38bdf8";
+        "margin:0 0 12px;font-size:20px;font-weight:700;color:#38bdf8;overflow-wrap:anywhere;word-break:break-word;line-height:1.25";
       amountEl.title = `${amountRaw} raw`;
       amountEl.textContent = `${amountXno} XNO`;
 
@@ -334,7 +357,7 @@ export function createNano402BrowserFetch(
       walletLink.href = nanoUri;
       walletLink.style.cssText =
         "display:inline-block;padding:8px 14px;background:#209ce9;color:#fff;border-radius:8px;text-decoration:none;font-size:12px;font-weight:600";
-      walletLink.textContent = "Open in Nautilus / Nault";
+      walletLink.textContent = "Open in Nano Wallet";
 
       actionsRow.appendChild(copyBtn);
       actionsRow.appendChild(walletLink);
@@ -383,7 +406,7 @@ export function createNano402BrowserFetch(
 
       const errorEl = document.createElement("p");
       errorEl.style.cssText =
-        "margin:0 0 8px;font-size:12px;color:#fb7185;min-height:16px";
+        "margin:0 0 8px;font-size:12px;color:#fb7185;min-height:16px;overflow-wrap:anywhere;word-break:break-word";
       if (initialError) {
         errorEl.textContent = initialError;
       }
@@ -425,13 +448,67 @@ export function createNano402BrowserFetch(
         }
       };
 
+      const checkPaymentPoll = async () => {
+        if (
+          !pollUrl ||
+          polling ||
+          settled ||
+          terminalError ||
+          submitting ||
+          awaitingWebNano ||
+          sentProof
+        ) {
+          return;
+        }
+        polling = true;
+        try {
+          const sep = pollUrl.includes("?") ? "&" : "?";
+          const checkUrl = `${pollUrl}${sep}amount=${encodeURIComponent(amountRaw)}&since=${encodeURIComponent(String(challengeSince))}`;
+          const res = await baseFetch(checkUrl, { method: "GET" });
+          if (!res.ok) return;
+          const data = (await res.json()) as { found?: unknown; hash?: unknown };
+          if (
+            data.found === true &&
+            typeof data.hash === "string" &&
+            isValidBlockHash(data.hash) &&
+            !settled &&
+            !terminalError &&
+            !submitting &&
+            !awaitingWebNano &&
+            !sentProof
+          ) {
+            const hash = data.hash.trim().toUpperCase();
+            hashInput.value = hash;
+            void submitProof({ hash });
+          }
+        } catch {
+          // Ignore transient poll errors; next tick or visibilitychange will retry
+        } finally {
+          polling = false;
+        }
+      };
+
+      const onVisibilityChange = () => {
+        if (
+          typeof document !== "undefined" &&
+          document.visibilityState === "visible"
+        ) {
+          void checkPaymentPoll();
+        }
+      };
+
       const cleanup = () => {
         stopListening();
         if (countdownTimer !== null) {
           clearInterval(countdownTimer);
           countdownTimer = null;
         }
+        if (pollTimer !== null) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
         document.removeEventListener("keydown", onKeyDown);
+        document.removeEventListener("visibilitychange", onVisibilityChange);
         modal.remove();
       };
 
@@ -598,6 +675,13 @@ export function createNano402BrowserFetch(
       if (settled) return;
 
       countdownTimer = setInterval(updateCountdown, 1000);
+
+      if (pollUrl && !terminalError && !sentProof) {
+        pollTimer = setInterval(() => {
+          void checkPaymentPoll();
+        }, 3000);
+        document.addEventListener("visibilitychange", onVisibilityChange);
+      }
 
       if (wsUrl && !terminalError && !sentProof) {
         stopWs = watchAccountConfirmations(

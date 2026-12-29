@@ -4,6 +4,7 @@ import {
   signChallengeToken,
   verifyChallengeToken,
   type StatelessChallengePayload,
+  type UniqueInvoiceMode,
 } from "./challenge";
 import {
   createDurableObjectLedgerClient,
@@ -33,8 +34,10 @@ export interface Nano402SessionRoutesConfig {
   intentTtlSeconds?: number;
   /** Require a signed top-up intent token with unique raw amount (blocks WS front-running). Defaults to true. */
   requireTopupIntent?: boolean;
-  /** Add a negligible unique raw offset (1..10^15 raw) to each top-up intent. Defaults to true. */
+  /** Add a unique offset to each top-up intent. Defaults to true. */
   uniqueInvoiceAmount?: boolean;
+  /** "raw" adds 1..10^15 raw; "wallet" adds 0.000001..0.000099 XNO (6-decimal safe for Natrium). Defaults to "raw". */
+  uniqueInvoiceMode?: UniqueInvoiceMode;
   /** Reject blocks with missing or zero local_timestamp. Defaults to true. */
   strictTimestamp?: boolean;
   requireConfirmed?: boolean;
@@ -86,6 +89,7 @@ export function createNano402SessionRoutes(
   const intentTtlSeconds = config.intentTtlSeconds ?? 300;
   const requireTopupIntent = config.requireTopupIntent ?? true;
   const uniqueInvoiceAmount = config.uniqueInvoiceAmount ?? true;
+  const uniqueInvoiceMode = config.uniqueInvoiceMode ?? "raw";
   const strictTimestamp = config.strictTimestamp ?? true;
   const requireConfirmed = config.requireConfirmed ?? true;
   const confirmTimeoutMs = config.confirmTimeoutMs ?? 3000;
@@ -198,7 +202,7 @@ export function createNano402SessionRoutes(
     const normalizedPayTo = normalizeNanoAddress(payTo);
     const network: NanoNetwork = config.network ?? env.NANO_NETWORK ?? "nano:mainnet";
     const invoiceAmount = uniqueInvoiceAmount
-      ? generateUniqueInvoiceAmount(requestedRaw)
+      ? generateUniqueInvoiceAmount(requestedRaw, uniqueInvoiceMode)
       : requestedRaw;
     const expiresAt = nowSeconds + intentTtlSeconds;
 

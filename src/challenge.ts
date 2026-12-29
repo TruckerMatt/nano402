@@ -39,9 +39,13 @@ export type VerifyChallengeTokenResult =
       error: string;
     };
 
+export type UniqueInvoiceMode = "raw" | "wallet";
+
 const STRICT_B64URL_RE = /^[A-Za-z0-9_-]+$/;
 const UNSIGNED_INT_RE = /^\d+$/;
 const MAX_OFFSET = 10n ** 15n; // <= 0.000000000000001 XNO (economically negligible, collision-resistant)
+const WALLET_OFFSET_UNIT = 10n ** 24n; // 0.000001 XNO (6 decimals — preserved by Natrium/Nault/Nautilus/Cake)
+const WALLET_MAX_STEPS = 99n; // 0.000001..0.000099 XNO
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
 
@@ -70,13 +74,20 @@ async function importChallengeKey(secret: string): Promise<CryptoKey> {
   return key;
 }
 
-export function generateUniqueInvoiceAmount(baseRaw: bigint): bigint {
+export function generateUniqueInvoiceAmount(
+  baseRaw: bigint,
+  mode: UniqueInvoiceMode = "raw"
+): bigint {
   if (baseRaw < 0n) {
     throw new Error("baseRaw must be non-negative");
   }
   const buf = new Uint32Array(2);
   crypto.getRandomValues(buf);
   const rand = (BigInt(buf[0]) << 32n) | BigInt(buf[1]); // uniform in [0, 2^64 - 1]
+  if (mode === "wallet") {
+    const step = (rand % WALLET_MAX_STEPS) + 1n; // in [1, 99]
+    return baseRaw + step * WALLET_OFFSET_UNIT;
+  }
   const offset = (rand % MAX_OFFSET) + 1n; // in [1, 10^15]
   return baseRaw + offset;
 }

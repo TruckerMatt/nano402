@@ -13,6 +13,7 @@ import { nano402, type Nano402PaymentContext } from "./middleware";
 import { SandboxNanoRpcClient } from "./sandbox-rpc";
 import { createNano402SessionRoutes } from "./sessions-routes";
 import {
+  isValidBlockHash,
   isValidNanoAddress,
   normalizeNanoAddress,
   rawToXno,
@@ -246,10 +247,150 @@ app.get("/api/qr", (c) => {
   });
 });
 
-app.route("/api/sessions", createNano402SessionRoutes());
+app.route(
+  "/api/sessions",
+  createNano402SessionRoutes({ uniqueInvoiceMode: "wallet" })
+);
 
 app.get("/api/free", (c) => {
   return c.json({ message: "This endpoint is free." });
+});
+
+async function postNanoRpc(
+  rpcUrl: string,
+  body: Record<string, unknown>,
+  timeoutMs = 6000
+): Promise<Record<string, unknown> | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(rpcUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const data: unknown = await res.json();
+    if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+    return data as Record<string, unknown>;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+app.get("/api/check-payment", async (c) => {
+  c.header("Cache-Control", "no-store");
+  const amount = c.req.query("amount") ?? "";
+  if (!/^\d{1,39}$/.test(amount) || BigInt(amount) <= 0n) {
+    return c.json({ error: "Invalid amount parameter (expected positive raw integer)" }, 400);
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const sinceRaw = c.req.query("since");
+  let since = nowSec - 180;
+  if (sinceRaw !== undefined && sinceRaw !== "") {
+    if (!/^\d+$/.test(sinceRaw)) {
+      return c.json({ error: "Invalid since parameter (expected unix seconds)" }, 400);
+    }
+    const parsed = Number(sinceRaw);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      return c.json({ error: "Invalid since parameter" }, 400);
+    }
+    since = parsed;
+  }
+
+  const merchantRaw = c.env.MERCHANT_NANO_ADDRESS;
+  if (!isValidNanoAddress(merchantRaw)) {
+    return c.json({ error: "Server misconfigured: invalid MERCHANT_NANO_ADDRESS" }, 500);
+  }
+  if (!c.env.NANO_RPC_URL || !c.env.NANO402_LEDGER) {
+    return c.json({ error: "Server misconfigured: missing RPC or ledger binding" }, 500);
+  }
+
+  const merchant = normalizeNanoAddress(merchantRaw);
+  const ledger = createDurableObjectLedgerClient(c.env.NANO402_LEDGER, "global");
+
+  // Step A: Check receivable (pending) sends matching exact amount.
+  const recData = await postNanoRpc(c.env.NANO_RPC_URL, {
+    action: "receivable",
+    account: merchant,
+    count: 10,
+    source: "true",
+  });
+  const recBlocks = recData?.blocks;
+  if (recBlocks && typeof recBlocks === "object" && !Array.isArray(recBlocks)) {
+    for (const [hash, info] of Object.entries(recBlocks as Record<string, unknown>)) {
+      if (!isValidBlockHash(hash) || !info || typeof info !== "object") continue;
+      const entryAmount = (info as { amount?: unknown }).amount;
+      if (typeof entryAmount === "string" && entryAmount === amount) {
+        const normalizedHash = hash.toUpperCase();
+        if (!(await ledger.isBlockClaimed(normalizedHash))) {
+          return c.json({ found: true, hash: normalizedHash });
+        }
+      }
+    }
+  }
+
+  // Step B: Check recent account_history (handles auto-received & self-send blocks).
+  const histData = await postNanoRpc(c.env.NANO_RPC_URL, {
+    action: "account_history",
+    account: merchant,
+    count: 10,
+  });
+  const history = histData?.history;
+  if (Array.isArray(history)) {
+    for (const item of history) {
+      if (!item || typeof item !== "object") continue;
+      const entry = item as {
+        type?: unknown;
+        account?: unknown;
+        amount?: unknown;
+        local_timestamp?: unknown;
+        hash?: unknown;
+      };
+      if (typeof entry.amount !== "string" || entry.amount !== amount) continue;
+      const ts =
+        typeof entry.local_timestamp === "string" && /^\d+$/.test(entry.local_timestamp)
+          ? Number(entry.local_timestamp)
+          : 0;
+      if (ts < since - 60) continue;
+
+      let candidateHash: string | null = null;
+      if (
+        entry.type === "send" &&
+        typeof entry.account === "string" &&
+        isValidNanoAddress(entry.account) &&
+        normalizeNanoAddress(entry.account) === merchant &&
+        typeof entry.hash === "string" &&
+        isValidBlockHash(entry.hash)
+      ) {
+        candidateHash = entry.hash.toUpperCase();
+      } else if (
+        entry.type === "receive" &&
+        typeof entry.hash === "string" &&
+        isValidBlockHash(entry.hash)
+      ) {
+        const info = await postNanoRpc(c.env.NANO_RPC_URL, {
+          action: "block_info",
+          json_block: "true",
+          hash: entry.hash.toUpperCase(),
+        });
+        const contents = info?.contents as { link?: unknown } | undefined;
+        if (contents && typeof contents.link === "string" && isValidBlockHash(contents.link)) {
+          candidateHash = contents.link.toUpperCase();
+        }
+      }
+
+      if (candidateHash && !(await ledger.isBlockClaimed(candidateHash))) {
+        return c.json({ found: true, hash: candidateHash });
+      }
+    }
+  }
+
+  return c.json({ found: false });
 });
 
 app.get(
@@ -257,6 +398,7 @@ app.get(
   nano402({
     priceXno: DEMO_PRICE_XNO,
     maxTimeoutSeconds: 120,
+    uniqueInvoiceMode: "wallet",
     description: "Protected Nano402 x402 v2 demo endpoint",
   }),
   (c) => {
@@ -289,6 +431,7 @@ app.post(
   nano402({
     priceXno: DEMO_PRICE_XNO,
     maxTimeoutSeconds: 120,
+    uniqueInvoiceMode: "wallet",
     description: "Post a message to the Nano402 public wall",
   }),
   async (c) => {

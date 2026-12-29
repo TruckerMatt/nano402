@@ -63,7 +63,8 @@ export class HttpNanoRpcClient implements NanoRpcClient {
     private readonly rpcUrl: string,
     options: HttpNanoRpcClientOptions = {}
   ) {
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.fetchImpl =
+      options.fetchImpl ?? ((input, init) => fetch(input, init));
     this.timeoutMs = options.timeoutMs ?? 8000;
     this.headers = options.headers ?? {};
   }

@@ -88,7 +88,9 @@ async function parseJsonSafe<T>(
 export function createRpcWalletSigner(
   opts: RpcWalletSignerOptions
 ): NanoPaymentSigner {
-  const fetchImpl = opts.fetchImpl ?? fetch;
+  const fetchImpl =
+    opts.fetchImpl ??
+    ((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init));
   const timeoutMs = opts.timeoutMs ?? 15_000;
 
   return {
@@ -323,7 +325,8 @@ export class Nano402Client {
 
   constructor(options: Nano402ClientOptions = {}) {
     this.signer = options.signer;
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.fetchImpl =
+      options.fetchImpl ?? ((input, init) => fetch(input, init));
     this.maxAmountRaw = resolveMaxRaw(options);
     this.allowedNetworks = options.allowedNetworks ?? ["nano:mainnet"];
     this.currentSessionToken = options.sessionToken;

@@ -106,4 +106,24 @@ describe("HttpNanoRpcClient", () => {
     const res = await timeoutClient.blockInfo("A".repeat(64));
     expect(res.error).toMatch(/timed out/i);
   });
+
+  it("never binds global fetch to the HttpNanoRpcClient instance (workerd Illegal invocation)", async () => {
+    const origFetch = globalThis.fetch;
+    let capturedThis: unknown = "unset";
+    globalThis.fetch = function (this: unknown) {
+      capturedThis = this;
+      return Promise.resolve(
+        new Response(JSON.stringify({ confirmed: "true" }), { status: 200 })
+      );
+    } as typeof fetch;
+
+    try {
+      const client = new HttpNanoRpcClient("https://rpc.example.test");
+      const res = await client.blockInfo("A".repeat(64));
+      expect(res.confirmed).toBe("true");
+      expect(capturedThis).not.toBe(client);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
