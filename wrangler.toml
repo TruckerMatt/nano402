@@ -1,0 +1,26 @@
+name = "nano402-edge"
+main = "src/index.ts"
+compatibility_date = "2025-01-01"
+
+[vars]
+NANO_RPC_URL = "https://rpc.nano.to"
+# Set NANO_RPC_MODE = "mock" for local offline testing without a live Nano RPC.
+NANO_RPC_MODE = "live"
+# Optional: WebSocket confirmation endpoint for the live browser widget modal.
+# NANO_WS_URL = "wss://rpc.nano.to/ws"
+NANO_NETWORK = "nano:mainnet"
+# Replace with your own Nano merchant address before deploying.
+MERCHANT_NANO_ADDRESS = "nano_1b5ggqf3bue5urkm3k6xh9a5iwz6jsqi5d8kd3br5h1gomrmbjofn4a7e11d"
+
+# Configure SESSION_SECRET (also used with domain separation for stateless HMAC challenges)
+# and optional CHALLENGE_SECRET:
+#   Locally: create .dev.vars with SESSION_SECRET="your-strong-random-secret"
+#   Production: run `wrangler secret put SESSION_SECRET`
+
+[[durable_objects.bindings]]
+name = "NANO402_LEDGER"
+class_name = "Nano402Ledger"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Nano402Ledger"]

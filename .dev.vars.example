@@ -1,0 +1,3 @@
+# Copy this file to .dev.vars for local Cloudflare Worker development.
+# In production, run: wrangler secret put SESSION_SECRET
+SESSION_SECRET="change-me-to-a-long-random-secret"

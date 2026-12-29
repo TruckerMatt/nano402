@@ -1,0 +1,446 @@
+import { renderSVG } from "uqr";
+import { watchAccountConfirmations } from "./ws-listener";
+import {
+  decodePaymentRequired,
+  encodeBase64Json,
+  isValidBlockHash,
+  isValidNanoAddress,
+  normalizeNanoAddress,
+  rawToXno,
+  type PaymentPayload,
+} from "./x402";
+
+export interface Nano402WidgetOptions {
+  wsUrl?: string;
+  fetchImpl?: typeof fetch;
+  title?: string;
+}
+
+export function renderPaymentQrSvg(nanoUri: string): string {
+  return renderSVG(nanoUri, {
+    ecc: "M",
+    border: 2,
+    pixelSize: 6,
+    whiteColor: "#ffffff",
+    blackColor: "#0a0e14",
+  });
+}
+
+function isSafeWsUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === "wss:") return true;
+    if (
+      parsed.protocol === "ws:" &&
+      (parsed.hostname === "localhost" ||
+        parsed.hostname === "127.0.0.1" ||
+        parsed.hostname === "[::1]")
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function buildMergedHeaders(
+  input: RequestInfo | URL,
+  init: RequestInit | undefined,
+  extra: Record<string, string>
+): Headers {
+  const headers = new Headers(
+    input instanceof Request ? input.headers : undefined
+  );
+  if (init?.headers) {
+    new Headers(init.headers).forEach((value, key) => {
+      headers.set(key, value);
+    });
+  }
+  for (const [k, v] of Object.entries(extra)) {
+    headers.set(k, v);
+  }
+  return headers;
+}
+
+const TERMINAL_ERROR_CODES = new Set([
+  "CHALLENGE_EXPIRED",
+  "CHALLENGE_REDEEMED",
+  "CHALLENGE_INVALID",
+  "CHALLENGE_MISMATCH",
+]);
+
+export function createNano402BrowserFetch(
+  defaultOpts: Nano402WidgetOptions = {}
+) {
+  const baseFetch =
+    defaultOpts.fetchImpl ??
+    ((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init));
+
+  return async function nano402Fetch(
+    input: RequestInfo | URL,
+    init?: RequestInit
+  ): Promise<Response> {
+    const firstInput = (
+      input instanceof Request ? input.clone() : input
+    ) as RequestInfo | URL;
+    const retryInput = (
+      input instanceof Request ? input.clone() : input
+    ) as RequestInfo | URL;
+
+    const res = await baseFetch(firstInput, init);
+    if (res.status !== 402) return res;
+
+    const header = res.headers.get("PAYMENT-REQUIRED");
+    if (!header) {
+      throw new Error("402 response missing PAYMENT-REQUIRED header");
+    }
+
+    const decoded = decodePaymentRequired(header);
+    if (!decoded.ok) {
+      throw new Error(`Invalid x402 v2 PAYMENT-REQUIRED header: ${decoded.error}`);
+    }
+
+    const accepted = decoded.value.accepts[0];
+    if (!accepted || !isValidNanoAddress(accepted.payTo)) {
+      throw new Error("PAYMENT-REQUIRED contains invalid payment requirements");
+    }
+
+    const payTo = normalizeNanoAddress(accepted.payTo);
+    const amountRaw = accepted.amount;
+    const amountBigInt = BigInt(amountRaw);
+    // Never trust accepted.extra.amountXno (could be spoofed); always derive from raw amount.
+    const amountXno = rawToXno(amountBigInt);
+    const exactAmount = accepted.extra?.exactAmount === true;
+    const challengeId =
+      typeof accepted.extra?.challengeId === "string" &&
+      accepted.extra.challengeId.trim().length > 0
+        ? accepted.extra.challengeId.trim()
+        : undefined;
+    const expiresAt =
+      typeof accepted.extra?.expiresAt === "number"
+        ? accepted.extra.expiresAt
+        : Math.floor(Date.now() / 1000) + accepted.maxTimeoutSeconds;
+    const windowWsUrl =
+      typeof window !== "undefined"
+        ? ((window as unknown as { NANO402_WS_URL?: string }).NANO402_WS_URL ??
+          undefined)
+        : undefined;
+    const rawWsUrl =
+      defaultOpts.wsUrl ??
+      (typeof accepted.extra?.wsUrl === "string"
+        ? accepted.extra.wsUrl
+        : undefined) ??
+      windowWsUrl;
+    const wsUrl = rawWsUrl && isSafeWsUrl(rawWsUrl) ? rawWsUrl : undefined;
+
+    const nanoUri = `nano:${encodeURIComponent(payTo)}?amount=${encodeURIComponent(amountRaw)}`;
+    const qrSvg = renderPaymentQrSvg(nanoUri);
+
+    return new Promise<Response>((resolve, reject) => {
+      let settled = false;
+      let terminalError = false;
+      let submitting = false;
+      let stopWs: (() => void) | null = null;
+      let countdownTimer: ReturnType<typeof setInterval> | null = null;
+
+      const modal = document.createElement("div");
+      modal.setAttribute("role", "dialog");
+      modal.setAttribute("aria-modal", "true");
+      modal.style.cssText =
+        "position:fixed;inset:0;background:rgba(4,8,16,.78);backdrop-filter:blur(4px);display:grid;place-items:center;z-index:9999;font-family:system-ui,-apple-system,sans-serif;padding:16px";
+
+      const card = document.createElement("div");
+      card.style.cssText =
+        "background:#0f172a;color:#f8fafc;border:1px solid #1e293b;padding:24px;border-radius:16px;width:100%;max-width:380px;text-align:center;box-shadow:0 24px 60px rgba(0,0,0,.55)";
+
+      const titleEl = document.createElement("h3");
+      titleEl.style.cssText = "margin:0 0 6px;font-size:18px;font-weight:700";
+      titleEl.textContent = defaultOpts.title ?? "Pay with Nano (XNO)";
+
+      const amountEl = document.createElement("p");
+      amountEl.style.cssText =
+        "margin:0 0 12px;font-size:20px;font-weight:700;color:#38bdf8";
+      amountEl.title = `${amountRaw} raw`;
+      amountEl.textContent = `${amountXno} XNO`;
+
+      const qrWrap = document.createElement("div");
+      qrWrap.style.cssText =
+        "background:#fff;border-radius:12px;padding:10px;display:inline-block;margin:0 auto 12px";
+
+      const qrImg = document.createElement("img");
+      qrImg.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(qrSvg)}`;
+      qrImg.alt = "Nano payment QR code";
+      qrImg.width = 180;
+      qrImg.height = 180;
+      qrImg.style.cssText = "display:block;width:180px;height:180px";
+      qrWrap.appendChild(qrImg);
+
+      const addrEl = document.createElement("p");
+      addrEl.style.cssText =
+        "margin:0 0 10px;font-size:11px;font-family:ui-monospace,monospace;color:#cbd5e1;word-break:break-all;background:#020617;padding:8px 10px;border-radius:8px;border:1px solid #1e293b";
+      addrEl.textContent = payTo;
+
+      const actionsRow = document.createElement("div");
+      actionsRow.style.cssText =
+        "display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-bottom:12px";
+
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.style.cssText =
+        "padding:8px 12px;border-radius:8px;border:1px solid #334155;background:#1e293b;color:#f1f5f9;font-size:12px;cursor:pointer";
+      copyBtn.textContent = "Copy Address";
+      copyBtn.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(payTo);
+          copyBtn.textContent = "Copied!";
+          setTimeout(() => {
+            copyBtn.textContent = "Copy Address";
+          }, 1500);
+        } catch {
+          copyBtn.textContent = "Copy failed";
+        }
+      };
+
+      const walletLink = document.createElement("a");
+      walletLink.href = nanoUri;
+      walletLink.style.cssText =
+        "display:inline-block;padding:8px 14px;background:#209ce9;color:#fff;border-radius:8px;text-decoration:none;font-size:12px;font-weight:600";
+      walletLink.textContent = "Open in Nautilus / Nault";
+
+      actionsRow.appendChild(copyBtn);
+      actionsRow.appendChild(walletLink);
+
+      const statusEl = document.createElement("p");
+      statusEl.style.cssText = "margin:0 0 8px;font-size:12px;color:#94a3b8";
+      statusEl.textContent = wsUrl
+        ? "Connecting to live confirmation feed..."
+        : "After sending, paste your 64-character block hash below.";
+
+      const timerEl = document.createElement("p");
+      timerEl.style.cssText = "margin:0 0 12px;font-size:11px;color:#64748b";
+
+      const form = document.createElement("form");
+      form.style.cssText = "display:flex;gap:6px;margin-bottom:10px";
+
+      const hashInput = document.createElement("input");
+      hashInput.type = "text";
+      hashInput.placeholder = "Block hash (64 hex chars)";
+      hashInput.autocomplete = "off";
+      hashInput.spellcheck = false;
+      hashInput.style.cssText =
+        "flex:1;min-width:0;padding:8px 10px;border-radius:8px;border:1px solid #334155;background:#020617;color:#f8fafc;font-size:12px;font-family:ui-monospace,monospace";
+
+      const verifyBtn = document.createElement("button");
+      verifyBtn.type = "submit";
+      verifyBtn.style.cssText =
+        "padding:8px 12px;border-radius:8px;border:none;background:#10b981;color:#022c22;font-size:12px;font-weight:700;cursor:pointer;white-space:nowrap";
+      verifyBtn.textContent = "Verify & Unlock";
+
+      form.appendChild(hashInput);
+      form.appendChild(verifyBtn);
+
+      const errorEl = document.createElement("p");
+      errorEl.style.cssText =
+        "margin:0 0 8px;font-size:12px;color:#fb7185;min-height:16px";
+
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.style.cssText =
+        "background:none;border:1px solid #334155;color:#cbd5e1;padding:6px 14px;border-radius:8px;font-size:12px;cursor:pointer";
+      cancelBtn.textContent = "Cancel";
+
+      for (const el of [
+        titleEl,
+        amountEl,
+        qrWrap,
+        addrEl,
+        actionsRow,
+        statusEl,
+        timerEl,
+        form,
+        errorEl,
+        cancelBtn,
+      ]) {
+        card.appendChild(el);
+      }
+      modal.appendChild(card);
+      document.body.appendChild(modal);
+
+      const onKeyDown = (evt: KeyboardEvent) => {
+        if (evt.key === "Escape") {
+          fail(new Error("Payment cancelled by user"));
+        }
+      };
+
+      const stopListening = () => {
+        if (stopWs) {
+          stopWs();
+          stopWs = null;
+        }
+      };
+
+      const cleanup = () => {
+        stopListening();
+        if (countdownTimer !== null) {
+          clearInterval(countdownTimer);
+          countdownTimer = null;
+        }
+        document.removeEventListener("keydown", onKeyDown);
+        modal.remove();
+      };
+
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+
+      const submitHash = async (rawHash: string) => {
+        if (settled || terminalError || submitting) return;
+        const hash = rawHash.trim().toUpperCase();
+        if (!isValidBlockHash(hash)) {
+          errorEl.textContent = "Please enter a valid 64-character hex block hash.";
+          return;
+        }
+
+        submitting = true;
+        errorEl.textContent = "";
+        verifyBtn.disabled = true;
+        statusEl.textContent = "Verifying confirmed payment on Nano ledger...";
+
+        try {
+          const payload: PaymentPayload = {
+            x402Version: 2,
+            accepted,
+            payload: { hash, challengeId },
+            resource: decoded.value.resource,
+          };
+
+          const retryHeaders = buildMergedHeaders(retryInput, init, {
+            "PAYMENT-SIGNATURE": encodeBase64Json(payload),
+          });
+          const nextRetryInput = (
+            retryInput instanceof Request ? retryInput.clone() : retryInput
+          ) as RequestInfo | URL;
+          const retryRes = await baseFetch(nextRetryInput, {
+            ...init,
+            headers: retryHeaders,
+          });
+
+          if (retryRes.ok) {
+            settled = true;
+            cleanup();
+            resolve(retryRes);
+            return;
+          }
+
+          let message = `Verification failed (HTTP ${retryRes.status})`;
+          let errCode: string | undefined;
+          try {
+            const errBody = (await retryRes.clone().json()) as {
+              error?: string;
+              code?: string;
+            };
+            if (errBody.error) message = errBody.error;
+            errCode = errBody.code;
+          } catch {
+            // Keep fallback message
+          }
+
+          errorEl.textContent = message;
+
+          if (errCode && TERMINAL_ERROR_CODES.has(errCode)) {
+            terminalError = true;
+            stopListening();
+            verifyBtn.disabled = true;
+            statusEl.textContent = "This challenge is no longer valid. Cancel and retry.";
+            return;
+          }
+
+          statusEl.textContent = wsUrl
+            ? "Waiting for a valid confirmation..."
+            : "Check the hash and try again.";
+        } catch (err) {
+          errorEl.textContent =
+            err instanceof Error ? err.message : "Network error while verifying";
+        } finally {
+          submitting = false;
+          if (!settled && !terminalError) {
+            verifyBtn.disabled = false;
+          }
+        }
+      };
+
+      form.onsubmit = (e) => {
+        e.preventDefault();
+        void submitHash(hashInput.value);
+      };
+
+      cancelBtn.onclick = () => {
+        fail(new Error("Payment cancelled by user"));
+      };
+
+      document.addEventListener("keydown", onKeyDown);
+
+      const updateCountdown = () => {
+        const remaining = Math.max(
+          0,
+          Math.floor(expiresAt - Date.now() / 1000)
+        );
+        const mins = Math.floor(remaining / 60);
+        const secs = remaining % 60;
+        timerEl.textContent = `Challenge expires in ${mins}:${secs.toString().padStart(2, "0")}`;
+        if (remaining <= 0) {
+          fail(new Error("Payment challenge expired"));
+        }
+      };
+
+      updateCountdown();
+      // Guard against already-expired challenge leaking interval & WebSocket.
+      if (settled) return;
+
+      countdownTimer = setInterval(updateCountdown, 1000);
+
+      if (wsUrl) {
+        stopWs = watchAccountConfirmations(
+          wsUrl,
+          payTo,
+          (hash, confirmedAmount) => {
+            const matchesAmount = exactAmount
+              ? confirmedAmount === amountBigInt
+              : confirmedAmount >= amountBigInt;
+            if (matchesAmount) {
+              hashInput.value = hash;
+              void submitHash(hash);
+            }
+          },
+          {
+            onlySend: true,
+            matchDestination: true,
+            onStateChange: (state) => {
+              if (submitting || settled) return;
+              if (state === "open") {
+                statusEl.textContent = "Listening live for your Nano confirmation...";
+              } else if (state === "connecting") {
+                statusEl.textContent = "Connecting to live confirmation feed...";
+              } else {
+                statusEl.textContent =
+                  "Live feed disconnected — retrying (or paste block hash below).";
+              }
+            },
+          }
+        );
+      }
+    });
+  };
+}
+
+if (typeof window !== "undefined") {
+  (
+    window as unknown as {
+      nano402Fetch?: ReturnType<typeof createNano402BrowserFetch>;
+    }
+  ).nano402Fetch = createNano402BrowserFetch();
+}
