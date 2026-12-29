@@ -1425,7 +1425,7 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
       };
 
       const SAFE_NANO_URI_RE =
-        /^nano:(?:nano|xrb)_[13][13-9a-km-uw-z]{59}\?amount=\d+$/;
+        /^nano:(?:nano|xrb)_[13][13-9a-km-uw-z]{59}\\?amount=\\d+$/;
       const REJECTED_TOPUP_CODES = new Set([
         "BLOCK_TOO_OLD",
         "AMOUNT_MISMATCH",

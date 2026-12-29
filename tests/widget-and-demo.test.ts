@@ -257,6 +257,7 @@ describe("widget, QR endpoint, and demo page routes", () => {
     expect(html).toContain("/api/sessions/topup/intent");
     expect(html).toContain("WebNano Web Wallet");
     expect(html).toContain("v0.1.1");
+    expect(html).toContain("\\?amount=\\d+");
 
     const widget = await app.request("/nano402-widget.js", {}, env);
     expect(widget.status).toBe(200);
