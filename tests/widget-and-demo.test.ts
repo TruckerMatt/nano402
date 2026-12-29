@@ -255,6 +255,8 @@ describe("widget, QR endpoint, and demo page routes", () => {
     const html = await demo.text();
     expect(html).toContain("/nano402-widget.js");
     expect(html).toContain("/api/sessions/topup/intent");
+    expect(html).toContain("WebNano Web Wallet");
+    expect(html).toContain("v0.1.1");
 
     const widget = await app.request("/nano402-widget.js", {}, env);
     expect(widget.status).toBe(200);
@@ -556,11 +558,13 @@ describe("widget, QR endpoint, and demo page routes", () => {
 
     const origFetch = globalThis.fetch;
     const targetAmount = "147000000000000000000000000";
+    const staleRecHash = "9".repeat(64);
     const sendHashRec = "1".repeat(64);
     const sendHashSelf = "2".repeat(64);
     const receiveHash = "3".repeat(64);
     const sendHashLinked = "4".repeat(64);
     let scenario: "receivable" | "self" | "receive" = "receivable";
+    const nowSec = Math.floor(Date.now() / 1000);
 
     globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body ?? "{}")) as {
@@ -571,14 +575,16 @@ describe("widget, QR endpoint, and demo page routes", () => {
         if (scenario === "receivable") {
           return new Response(
             JSON.stringify({
-              blocks: { [sendHashRec]: { amount: targetAmount, source: OTHER } },
+              blocks: {
+                [staleRecHash]: { amount: targetAmount, source: OTHER },
+                [sendHashRec]: { amount: targetAmount, source: OTHER },
+              },
             })
           );
         }
         return new Response(JSON.stringify({ blocks: [] }));
       }
       if (body.action === "account_history") {
-        const now = Math.floor(Date.now() / 1000);
         if (scenario === "self") {
           return new Response(
             JSON.stringify({
@@ -587,7 +593,7 @@ describe("widget, QR endpoint, and demo page routes", () => {
                   type: "send",
                   account: MERCHANT,
                   amount: targetAmount,
-                  local_timestamp: String(now),
+                  local_timestamp: String(nowSec),
                   hash: sendHashSelf,
                 },
               ],
@@ -601,11 +607,21 @@ describe("widget, QR endpoint, and demo page routes", () => {
                 type: "receive",
                 account: OTHER,
                 amount: targetAmount,
-                local_timestamp: String(now),
+                local_timestamp: String(nowSec),
                 hash: receiveHash,
               },
             ],
           })
+        );
+      }
+      if (body.action === "block_info" && body.hash === staleRecHash) {
+        return new Response(
+          JSON.stringify({ local_timestamp: String(nowSec - 3600) })
+        );
+      }
+      if (body.action === "block_info" && body.hash === sendHashRec) {
+        return new Response(
+          JSON.stringify({ local_timestamp: String(nowSec) })
         );
       }
       if (body.action === "block_info" && body.hash === receiveHash) {
@@ -661,6 +677,7 @@ describe("widget, QR endpoint, and demo page routes", () => {
     const msgListeners: Array<(evt: MessageEvent) => void> = [];
     let openCalls = 0;
     let openedUrl = "";
+    const fakePopup = { closed: false };
     const prevWin = (globalThis as Record<string, unknown>).window;
     (globalThis as Record<string, unknown>).window = {
       location: { origin: "https://demo.example" },
@@ -674,7 +691,7 @@ describe("widget, QR endpoint, and demo page routes", () => {
       open: (url: string) => {
         openCalls += 1;
         openedUrl = url;
-        return { closed: false };
+        return fakePopup;
       },
     };
 
@@ -749,17 +766,33 @@ describe("widget, QR endpoint, and demo page routes", () => {
       for (const fn of [...msgListeners]) {
         fn({
           origin: "https://webnano-wallet.example",
+          source: fakePopup,
           data: { type: "webnano-pay-result", reqId: "wrong", ok: true, hash: "A".repeat(64) },
-        } as MessageEvent);
+        } as unknown as MessageEvent);
       }
       expect(calls).toBe(1);
 
-      // Valid origin + matching reqId triggers verification (returns 503)
+      // Mismatched evt.source MUST be ignored even with matching origin & reqId
       for (const fn of [...msgListeners]) {
         fn({
           origin: "https://webnano-wallet.example",
+          source: { other: true },
+          data: { type: "webnano-pay-result", reqId, ok: true, hash: "A".repeat(64) },
+        } as unknown as MessageEvent);
+      }
+      expect(calls).toBe(1);
+
+      // Manual hash input MUST stay enabled while WebNano Web popup is open (mobile fallback)
+      const manualInput = dom.body.findAll((el) => el.tagName === "INPUT")[0];
+      expect(manualInput.disabled).toBe(false);
+
+      // Valid origin + source + matching reqId triggers verification (returns 503)
+      for (const fn of [...msgListeners]) {
+        fn({
+          origin: "https://webnano-wallet.example",
+          source: fakePopup,
           data: { type: "webnano-pay-result", reqId, ok: true, hash: "D".repeat(64) },
-        } as MessageEvent);
+        } as unknown as MessageEvent);
       }
       await new Promise((r) => setTimeout(r, 15));
       expect(calls).toBe(2);

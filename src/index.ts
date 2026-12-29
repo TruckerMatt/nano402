@@ -49,7 +49,12 @@ const DEMO_HTML_HEADERS: Record<string, string> = {
   "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "no-referrer",
   "X-Frame-Options": "DENY",
+  "Content-Security-Policy":
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' wss://ws.nano.to https:; frame-ancestors 'none'; base-uri 'self'",
 };
+
+const RETRIABLE_CHECK_RPC_ERROR_RE =
+  /rate.?limit|too many|disabled|not allowed|not supported|unavailable|timeout|timed out|overloaded|connection error|fetcherror/i;
 
 const sandboxRpc = new SandboxNanoRpcClient();
 
@@ -265,7 +270,10 @@ async function postNanoRpc(
     .split(",")
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
-  for (const targetUrl of urls) {
+  const action = body.action;
+  for (let i = 0; i < urls.length; i++) {
+    const targetUrl = urls[i];
+    const hasFallback = i < urls.length - 1;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -278,7 +286,18 @@ async function postNanoRpc(
       if (!res.ok) continue;
       const data: unknown = await res.json();
       if (!data || typeof data !== "object" || Array.isArray(data)) continue;
-      return data as Record<string, unknown>;
+      const record = data as Record<string, unknown>;
+      if (hasFallback && typeof record.error === "string") {
+        if (
+          action === "receivable" ||
+          action === "account_history" ||
+          RETRIABLE_CHECK_RPC_ERROR_RE.test(record.error) ||
+          (action === "block_info" && /block not found/i.test(record.error))
+        ) {
+          continue;
+        }
+      }
+      return record;
     } catch {
       continue;
     } finally {
@@ -320,11 +339,11 @@ app.get("/api/check-payment", async (c) => {
   const merchant = normalizeNanoAddress(merchantRaw);
   const ledger = createDurableObjectLedgerClient(c.env.NANO402_LEDGER, "global");
 
-  // Step A: Check receivable (pending) sends matching exact amount.
+  // Step A: Check receivable (pending) sends matching exact amount and recency.
   const recData = await postNanoRpc(c.env.NANO_RPC_URL, {
     action: "receivable",
     account: merchant,
-    count: 10,
+    count: 200,
     source: "true",
   });
   const recBlocks = recData?.blocks;
@@ -334,9 +353,18 @@ app.get("/api/check-payment", async (c) => {
       const entryAmount = (info as { amount?: unknown }).amount;
       if (typeof entryAmount === "string" && entryAmount === amount) {
         const normalizedHash = hash.toUpperCase();
-        if (!(await ledger.isBlockClaimed(normalizedHash))) {
-          return c.json({ found: true, hash: normalizedHash });
-        }
+        if (await ledger.isBlockClaimed(normalizedHash)) continue;
+        // Verify block timestamp so stale unpocketed receivables cannot poison a bucket.
+        const blockInfo = await postNanoRpc(c.env.NANO_RPC_URL, {
+          action: "block_info",
+          json_block: "true",
+          hash: normalizedHash,
+        });
+        const rawTs = blockInfo?.local_timestamp;
+        const ts =
+          typeof rawTs === "string" && /^\d+$/.test(rawTs) ? Number(rawTs) : 0;
+        if (ts > 0 && ts < since - 60) continue;
+        return c.json({ found: true, hash: normalizedHash });
       }
     }
   }

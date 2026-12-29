@@ -158,4 +158,53 @@ describe("HttpNanoRpcClient", () => {
       "https://rpc3.example.test",
     ]);
   });
+
+  it("fails over on HTTP 403 and retriable HTTP 200 errors, but preserves deterministic Old block", async () => {
+    const called: string[] = [];
+    const client = new HttpNanoRpcClient(
+      "https://rpc1.example.test, https://rpc2.example.test, https://rpc3.example.test",
+      {
+        fetchImpl: async (url) => {
+          const u = String(url);
+          called.push(u);
+          if (u.includes("rpc1")) {
+            return new Response(JSON.stringify({ error: "Forbidden" }), {
+              status: 403,
+            });
+          }
+          if (u.includes("rpc2")) {
+            return new Response(JSON.stringify({ error: "Block not found" }), {
+              status: 200,
+            });
+          }
+          return new Response(JSON.stringify({ confirmed: "true" }), {
+            status: 200,
+          });
+        },
+      }
+    );
+    expect((await client.blockInfo("A".repeat(64))).confirmed).toBe("true");
+    expect(called).toEqual([
+      "https://rpc1.example.test",
+      "https://rpc2.example.test",
+      "https://rpc3.example.test",
+    ]);
+
+    // Deterministic "Old block" on process() must NOT unnecessarily hit fallback
+    const procCalled: string[] = [];
+    const { block } = makeValidBlock();
+    const procClient = new HttpNanoRpcClient(
+      "https://rpc1.example.test, https://rpc2.example.test",
+      {
+        fetchImpl: async (url) => {
+          procCalled.push(String(url));
+          return new Response(JSON.stringify({ error: "Old block" }), {
+            status: 200,
+          });
+        },
+      }
+    );
+    expect(await procClient.process(block)).toEqual({ error: "Old block" });
+    expect(procCalled).toEqual(["https://rpc1.example.test"]);
+  });
 });

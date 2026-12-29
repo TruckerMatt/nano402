@@ -137,6 +137,18 @@ const TERMINAL_ERROR_CODES = new Set([
   "CHALLENGE_MISMATCH",
 ]);
 
+const REJECTED_HASH_CODES = new Set([
+  "BLOCK_TOO_OLD",
+  "AMOUNT_MISMATCH",
+  "DESTINATION_MISMATCH",
+  "WRONG_SUBTYPE",
+  "BLOCK_REPLAY",
+  "INVALID_PROOF",
+  "BLOCK_MISMATCH",
+  "INSUFFICIENT_AMOUNT",
+  "TIMESTAMP_INVALID",
+]);
+
 interface PaidProof {
   hash: string;
   block?: NanoSignedStateBlock;
@@ -319,7 +331,10 @@ export function createNano402BrowserFetch(
       let pollTimer: ReturnType<typeof setInterval> | null = null;
       let polling = false;
       let activeWebWalletReqId: string | null = null;
+      let webWalletPopup: Window | null = null;
+      let popupCloseTimer: ReturnType<typeof setInterval> | null = null;
       let onWebWalletMessage: ((evt: MessageEvent) => void) | null = null;
+      const rejectedHashes = new Set<string>();
 
       const modal = document.createElement("div");
       modal.setAttribute("role", "dialog");
@@ -533,6 +548,7 @@ export function createNano402BrowserFetch(
             !sentProof
           ) {
             const hash = data.hash.trim().toUpperCase();
+            if (rejectedHashes.has(hash)) return;
             hashInput.value = hash;
             void submitProof({ hash });
           }
@@ -557,7 +573,12 @@ export function createNano402BrowserFetch(
           window.removeEventListener("message", onWebWalletMessage);
           onWebWalletMessage = null;
         }
+        if (popupCloseTimer !== null) {
+          clearInterval(popupCloseTimer);
+          popupCloseTimer = null;
+        }
         activeWebWalletReqId = null;
+        webWalletPopup = null;
       };
 
       const cleanup = () => {
@@ -630,6 +651,10 @@ export function createNano402BrowserFetch(
 
           errorEl.textContent = message;
 
+          if (errCode && REJECTED_HASH_CODES.has(errCode)) {
+            rejectedHashes.add(hash);
+          }
+
           if (errCode && TERMINAL_ERROR_CODES.has(errCode)) {
             terminalError = true;
             stopListening();
@@ -659,7 +684,7 @@ export function createNano402BrowserFetch(
               webWalletBtn.textContent = sentProof
                 ? "Retry Verification (Already Paid)"
                 : "Pay with WebNano Web (Exact Raw)";
-              webWalletBtn.disabled = false;
+              webWalletBtn.disabled = webWalletPopup !== null && !sentProof;
             }
           }
         }
@@ -732,6 +757,9 @@ export function createNano402BrowserFetch(
           onWebWalletMessage = (evt: MessageEvent) => {
             if (settled || terminalError) return;
             if (evt.origin !== webWalletTarget.origin) return;
+            if (webWalletPopup && evt.source !== webWalletPopup) {
+              return;
+            }
             const data = evt.data as
               | {
                   type?: string;
@@ -751,8 +779,6 @@ export function createNano402BrowserFetch(
             }
 
             detachWebWalletListener();
-            awaitingWebNano = false;
-            hashInput.disabled = false;
 
             if (data.ok === true && typeof data.hash === "string" && isValidBlockHash(data.hash)) {
               sentProof = {
@@ -761,19 +787,15 @@ export function createNano402BrowserFetch(
               };
               hashInput.value = sentProof.hash;
               webWalletBtn!.textContent = "Retry Verification (Already Paid)";
+              webWalletBtn!.disabled = false;
               void submitProof(sentProof);
               return;
             }
 
-            if (expiredWhileAwaiting && !sentProof) {
-              fail(new Error("Payment challenge expired"));
-              return;
-            }
             errorEl.textContent = data.error || "WebNano Web payment cancelled";
             statusEl.textContent = idleStatusText();
-            if (!settled && !terminalError) {
+            if (!settled && !terminalError && !submitting) {
               webWalletBtn!.disabled = false;
-              verifyBtn.disabled = false;
             }
           };
 
@@ -796,11 +818,30 @@ export function createNano402BrowserFetch(
             return;
           }
 
-          awaitingWebNano = true;
+          // Keep WS matching, polling, and manual hash input active while popup is open
+          // so mobile browsers without window.opener still auto-detect immediately.
+          // Only disable webWalletBtn to prevent opening a second popup.
+          webWalletPopup = popup;
           webWalletBtn!.disabled = true;
-          verifyBtn.disabled = true;
-          hashInput.disabled = true;
-          statusEl.textContent = "Waiting for WebNano Web approval...";
+          statusEl.textContent = "Waiting for WebNano Web approval (auto-detect still active)...";
+
+          popupCloseTimer = setInterval(() => {
+            if (!webWalletPopup) return;
+            let isClosed = false;
+            try {
+              isClosed = webWalletPopup.closed === true;
+            } catch {
+              isClosed = false;
+            }
+            if (isClosed) {
+              detachWebWalletListener();
+              if (!settled && !terminalError && !submitting && !sentProof) {
+                webWalletBtn!.disabled = false;
+                statusEl.textContent = idleStatusText();
+                void checkPaymentPoll();
+              }
+            }
+          }, 500);
         };
       }
 
@@ -853,7 +894,7 @@ export function createNano402BrowserFetch(
             const matchesAmount = exactAmount
               ? confirmedAmount === amountBigInt
               : confirmedAmount >= amountBigInt;
-            if (matchesAmount && !awaitingWebNano && !sentProof) {
+            if (matchesAmount && !awaitingWebNano && !sentProof && !rejectedHashes.has(hash)) {
               hashInput.value = hash;
               void submitProof({ hash });
             }

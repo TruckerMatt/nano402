@@ -98,6 +98,7 @@ export function watchAccountConfirmations(
           })
         );
       } catch (err) {
+        if (closed) return;
         options.onError?.(err);
         return;
       }
@@ -149,6 +150,7 @@ export function watchAccountConfirmations(
         }
         msg = JSON.parse(rawText);
       } catch (err) {
+        if (closed) return;
         options.onError?.(err);
         return;
       }

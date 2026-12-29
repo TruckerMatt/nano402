@@ -233,5 +233,28 @@ describe("watchAccountConfirmations", () => {
     stop2();
     await pending;
     expect(lateEvents).toEqual([]);
+
+    // Rejecting Blob.text() after stop() must NOT invoke onError
+    const lateErrors: unknown[] = [];
+    const stop3 = watchAccountConfirmations(
+      "wss://ws.nano.to",
+      MERCHANT,
+      () => {},
+      {
+        WebSocketImpl: FakeWebSocket as unknown as typeof WebSocket,
+        pingIntervalMs: 0,
+        onError: (e) => lateErrors.push(e),
+      }
+    );
+    const ws3 = FakeWebSocket.instances[2];
+    ws3.simulateOpen();
+    const badBlob = new Blob(["ok"]);
+    Object.defineProperty(badBlob, "text", {
+      value: () => Promise.reject(new Error("blob read failed")),
+    });
+    const pendingErr = ws3.simulateMessage(badBlob);
+    stop3();
+    await pendingErr;
+    expect(lateErrors).toEqual([]);
   });
 });

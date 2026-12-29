@@ -54,6 +54,20 @@ export function sanitizeCanonicalStateBlock(
   };
 }
 
+const RETRIABLE_RPC_ERROR_RE =
+  /rate.?limit|too many|disabled|not allowed|not supported|unavailable|timeout|timed out|overloaded|connection error|fetcherror/i;
+
+function isRetriableRpcPayloadError(
+  action: unknown,
+  errMessage: string
+): boolean {
+  if (RETRIABLE_RPC_ERROR_RE.test(errMessage)) return true;
+  if (action === "block_info" && /block not found/i.test(errMessage)) {
+    return true;
+  }
+  return false;
+}
+
 export class HttpNanoRpcClient implements NanoRpcClient {
   private readonly rpcUrls: string[];
   private readonly fetchImpl: typeof fetch;
@@ -117,7 +131,14 @@ export class HttpNanoRpcClient implements NanoRpcClient {
               ? (data as { error: string }).error
               : `RPC request failed with HTTP ${res.status}`;
           lastError = rpcErr;
-          if (hasFallback && (res.status === 429 || res.status >= 500)) {
+          if (
+            hasFallback &&
+            (res.status === 401 ||
+              res.status === 403 ||
+              res.status === 408 ||
+              res.status === 429 ||
+              res.status >= 500)
+          ) {
             continue;
           }
           return { error: rpcErr } as T;
@@ -127,6 +148,16 @@ export class HttpNanoRpcClient implements NanoRpcClient {
           lastError = "RPC returned non-object response";
           if (hasFallback) continue;
           return { error: lastError } as T;
+        }
+
+        const errField = (data as { error?: unknown }).error;
+        if (
+          hasFallback &&
+          typeof errField === "string" &&
+          isRetriableRpcPayloadError(body.action, errField)
+        ) {
+          lastError = errField;
+          continue;
         }
 
         return data as T;

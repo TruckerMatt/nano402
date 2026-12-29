@@ -12,11 +12,11 @@ const DEFAULT_SANDBOX_ACCOUNT =
   "nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3";
 
 const WEBNANO_RELEASE_URL =
-  "https://github.com/TruckerMatt/webnano/releases/tag/v0.1.0";
+  "https://github.com/TruckerMatt/webnano/releases/tag/v0.1.1";
 const WEBNANO_CHROME_ZIP =
-  "https://github.com/TruckerMatt/webnano/releases/download/v0.1.0/webnano-v0.1.0-chrome.zip";
+  "https://github.com/TruckerMatt/webnano/releases/download/v0.1.1/webnano-v0.1.1-chrome.zip";
 const WEBNANO_FIREFOX_ZIP =
-  "https://github.com/TruckerMatt/webnano/releases/download/v0.1.0/webnano-v0.1.0-firefox.zip";
+  "https://github.com/TruckerMatt/webnano/releases/download/v0.1.1/webnano-v0.1.1-firefox.zip";
 const WEBNANO_WEB_WALLET_URL = "https://webnano-wallet.betatestermatt.workers.dev";
 const NANO402_REPO_URL = "https://github.com/TruckerMatt/nano402";
 const WEBNANO_REPO_URL = "https://github.com/TruckerMatt/webnano";
@@ -449,9 +449,10 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
           </p>
         </div>
         <div class="repo-links">
+          <a class="btn-link green" style="color:#022c22" href="${WEBNANO_WEB_WALLET_URL}" target="_blank" rel="noopener noreferrer">WebNano Web Wallet ↗</a>
           <a href="${NANO402_REPO_URL}" target="_blank" rel="noopener noreferrer">nano402 repo</a>
           <a href="${WEBNANO_REPO_URL}" target="_blank" rel="noopener noreferrer">webnano repo</a>
-          <a href="${WEBNANO_RELEASE_URL}" target="_blank" rel="noopener noreferrer">WebNano v0.1.0</a>
+          <a href="${WEBNANO_RELEASE_URL}" target="_blank" rel="noopener noreferrer">WebNano v0.1.1</a>
         </div>
       </div>
 
@@ -459,7 +460,7 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
         <span>Merchant Address:</span>
         <span class="addr" id="merchant-addr">${escapeHtml(merchantAddress)}</span>
         <button id="btn-copy-merchant" class="secondary small" type="button">Copy</button>
-        <span style="margin-left:auto">Price per demo action: <strong>${escapeHtml(priceXno)} XNO</strong></span>
+        <span style="margin-left:auto">Base price: <strong>${escapeHtml(priceXno)} XNO</strong> <span style="color:#64748b">(+0.000001–0.000099 unique offset)</span></span>
       </div>
 
       <div>
@@ -484,7 +485,7 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
           <span id="webnano-badge" class="badge amber">Optional for 1-Click</span>
         </h3>
         <p id="webnano-desc">
-          Install WebNano v0.1.0 to unlock 1-click &amp; 0-click auto-approved <code>window.nano</code> payments right in your browser (or use the QR modal / Simulated Sandbox without installing anything).
+          Install WebNano v0.1.1 to unlock 1-click &amp; 0-click auto-approved <code>window.nano</code> payments right in your browser (or use the WebNano Web Wallet / QR modal / Simulated Sandbox without installing anything).
         </p>
         <ol id="webnano-steps" class="banner-steps">
           <li>Download the Chrome or Firefox ZIP below and extract it to a folder.</li>
@@ -494,8 +495,8 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
       </div>
       <div id="webnano-actions" class="banner-actions">
         <a class="btn-link green" href="${WEBNANO_WEB_WALLET_URL}" target="_blank" rel="noopener noreferrer">Open WebNano Web / Mobile Wallet</a>
-        <a class="btn-link secondary" href="${WEBNANO_CHROME_ZIP}" target="_blank" rel="noopener noreferrer">Chrome ZIP (v0.1.0)</a>
-        <a class="btn-link secondary" href="${WEBNANO_FIREFOX_ZIP}" target="_blank" rel="noopener noreferrer">Firefox ZIP (v0.1.0)</a>
+        <a class="btn-link secondary" href="${WEBNANO_CHROME_ZIP}" target="_blank" rel="noopener noreferrer">Chrome ZIP (v0.1.1)</a>
+        <a class="btn-link secondary" href="${WEBNANO_FIREFOX_ZIP}" target="_blank" rel="noopener noreferrer">Firefox ZIP (v0.1.1)</a>
       </div>
     </section>
 
@@ -630,7 +631,7 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
 
     <footer>
       <span>Nano402 Edge Demo · Stateless HMAC challenges + SQLite Durable Object replay protection</span>
-      <span><a href="/api">JSON API Manifest</a> · <a href="/health">Health Check</a></span>
+      <span><a href="${WEBNANO_WEB_WALLET_URL}" target="_blank" rel="noopener noreferrer">WebNano Web Wallet</a> · <a href="/api">JSON API Manifest</a> · <a href="/health">Health Check</a></span>
     </footer>
   </main>
 
@@ -639,12 +640,11 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
     window.NANO402_POLL_URL = "/api/check-payment";
     window.NANO402_WEB_WALLET_URL = ${safeJsonForScript(WEBNANO_WEB_WALLET_URL)};
   </script>
-  <script src="/nano402-widget.js?v=3"></script>
+  <script src="/nano402-widget.js?v=4"></script>
   <script>
     (function () {
       const cfg = window.NANO402_CONFIG;
       const RAW_PER_XNO = 1000000000000000000000000000000n;
-      const PRICE_RAW = 100000000000000000000000000n;
       const SANDBOX_INITIAL_BALANCE_RAW = 100000000000000000000000000000000n;
       const HEX64_RE = /^[0-9a-fA-F]{64}$/;
       const MAX_LOGS = 20;
@@ -707,6 +707,7 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
         const frac = (parts[1] || "").padEnd(30, "0");
         return BigInt(whole) * RAW_PER_XNO + BigInt(frac);
       }
+      const PRICE_RAW = xnoToRaw(cfg.priceXno || "0.0001");
 
       function rawToXno(rawStr) {
         try {
@@ -888,15 +889,22 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
           // ignore non-JSON body
         }
 
-        addInspectorLog({
-          method,
-          path,
-          status: res.status,
-          latencyMs,
-          time: new Date().toLocaleTimeString(),
-          tags,
-          details,
-        });
+        const isPollCheck = path.startsWith("/api/check-payment");
+        const foundPollHit =
+          isPollCheck &&
+          details.response.body &&
+          details.response.body.found === true;
+        if (!isPollCheck || foundPollHit) {
+          addInspectorLog({
+            method,
+            path,
+            status: res.status,
+            latencyMs,
+            time: new Date().toLocaleTimeString(),
+            tags,
+            details,
+          });
+        }
         return res;
       }
 
@@ -973,10 +981,17 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
         steps.classList.add("hidden");
         actions.textContent = "";
 
-        title.textContent = "WebNano v" + (wn.version || "0.1.0") + " Detected ";
+        title.textContent = "WebNano v" + (wn.version || "0.1.1") + " Detected ";
         badge.className = "badge green";
         badge.textContent = state.connectedAddress ? "Connected" : "Ready";
         title.appendChild(badge);
+
+        const webWalletLink = document.createElement("a");
+        webWalletLink.className = "btn-link secondary small";
+        webWalletLink.href = window.NANO402_WEB_WALLET_URL || "${WEBNANO_WEB_WALLET_URL}";
+        webWalletLink.target = "_blank";
+        webWalletLink.rel = "noopener noreferrer";
+        webWalletLink.textContent = "Web / Mobile Wallet ↗";
 
         if (state.connectedAddress) {
           desc.textContent =
@@ -990,6 +1005,7 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
             "..." +
             state.connectedAddress.slice(-6);
           actions.appendChild(pill);
+          actions.appendChild(webWalletLink);
         } else {
           desc.textContent =
             "WebNano is active in this browser! Connect your pocket-change account to test 1-click & 0-click window.nano payments.";
@@ -1009,6 +1025,7 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
             }
           };
           actions.appendChild(btn);
+          actions.appendChild(webWalletLink);
 
           try {
             if (typeof wn.isEnabled === "function") {
@@ -1322,16 +1339,26 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
         const ep = endpoints();
         const amountXno = $("topup-amount").value.trim() || "0.0005";
         const out = $("sess-output");
-        const tok = getToken();
-        const headers = { "Content-Type": "application/json" };
+        let tok = getToken();
+        let headers = { "Content-Type": "application/json" };
         if (tok) headers.Authorization = "Bearer " + tok;
 
         try {
-          const intentRes = await inspectedFetch(ep.intent, {
+          let intentRes = await inspectedFetch(ep.intent, {
             method: "POST",
             headers,
             body: JSON.stringify({ amountXno }),
           });
+          if (intentRes.status === 401 && tok) {
+            setToken("");
+            tok = "";
+            headers = { "Content-Type": "application/json" };
+            intentRes = await inspectedFetch(ep.intent, {
+              method: "POST",
+              headers,
+              body: JSON.stringify({ amountXno }),
+            });
+          }
           const intentData = await intentRes.json();
           if (!intentRes.ok || !intentData.intentToken) {
             setOutput(out, "POST " + ep.intent + " -> " + intentRes.status, intentData);
