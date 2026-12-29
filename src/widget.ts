@@ -1,3 +1,4 @@
+import type { NanoSignedStateBlock } from "./rpc";
 import { renderSVG } from "uqr";
 import { watchAccountConfirmations } from "./ws-listener";
 import {
@@ -10,10 +11,37 @@ import {
   type PaymentPayload,
 } from "./x402";
 
+export interface WebNanoSendResponse {
+  hash: string;
+  block?: NanoSignedStateBlock;
+  amountRaw?: string;
+}
+
+export interface WebNanoProvider {
+  isWebNano?: boolean;
+  send(params: {
+    to: string;
+    amountRaw?: string;
+    amountXno?: string;
+    memo?: string;
+  }): Promise<WebNanoSendResponse>;
+}
+
 export interface Nano402WidgetOptions {
   wsUrl?: string;
   fetchImpl?: typeof fetch;
   title?: string;
+  /** Attempt window.nano.send() before opening the modal (great for auto-approved sites). Defaults to false. */
+  autoPayWithWebNano?: boolean;
+}
+
+function getWebNanoProvider(): WebNanoProvider | null {
+  if (typeof window === "undefined") return null;
+  const candidate = (window as unknown as { nano?: WebNanoProvider }).nano;
+  if (candidate && candidate.isWebNano && typeof candidate.send === "function") {
+    return candidate;
+  }
+  return null;
 }
 
 export function renderPaymentQrSvg(nanoUri: string): string {
@@ -70,6 +98,11 @@ const TERMINAL_ERROR_CODES = new Set([
   "CHALLENGE_MISMATCH",
 ]);
 
+interface PaidProof {
+  hash: string;
+  block?: NanoSignedStateBlock;
+}
+
 export function createNano402BrowserFetch(
   defaultOpts: Nano402WidgetOptions = {}
 ) {
@@ -121,6 +154,12 @@ export function createNano402BrowserFetch(
       typeof accepted.extra?.expiresAt === "number"
         ? accepted.extra.expiresAt
         : Math.floor(Date.now() / 1000) + accepted.maxTimeoutSeconds;
+
+    // Reject already-expired challenges BEFORE attempting autoPayWithWebNano or creating UI/timers.
+    if (expiresAt <= Math.floor(Date.now() / 1000)) {
+      throw new Error("Payment challenge expired");
+    }
+
     const windowWsUrl =
       typeof window !== "undefined"
         ? ((window as unknown as { NANO402_WS_URL?: string }).NANO402_WS_URL ??
@@ -137,10 +176,85 @@ export function createNano402BrowserFetch(
     const nanoUri = `nano:${encodeURIComponent(payTo)}?amount=${encodeURIComponent(amountRaw)}`;
     const qrSvg = renderPaymentQrSvg(nanoUri);
 
+    // Only offer WebNano on mainnet (prevents burning mainnet XNO on beta/test challenges).
+    const webNano =
+      accepted.network === "nano:mainnet" ? getWebNanoProvider() : null;
+    const memo =
+      decoded.value.resource.description ?? `Pay ${decoded.value.resource.url}`;
+
+    const trySubmitProof = async (proof: PaidProof): Promise<Response> => {
+      const payload: PaymentPayload = {
+        x402Version: 2,
+        accepted,
+        payload: {
+          hash: proof.hash.trim().toUpperCase(),
+          ...(proof.block ? { block: proof.block } : {}),
+          challengeId,
+        },
+        resource: decoded.value.resource,
+      };
+      const retryHeaders = buildMergedHeaders(retryInput, init, {
+        "PAYMENT-SIGNATURE": encodeBase64Json(payload),
+      });
+      const nextRetryInput = (
+        retryInput instanceof Request ? retryInput.clone() : retryInput
+      ) as RequestInfo | URL;
+      return baseFetch(nextRetryInput, {
+        ...init,
+        headers: retryHeaders,
+      });
+    };
+
+    // Track already-broadcast proof so neither auto-pay nor modal retry ever double-spends!
+    let sentProof: PaidProof | null = null;
+    let initialError = "";
+    let initialTerminalError = false;
+
+    if (defaultOpts.autoPayWithWebNano && webNano) {
+      try {
+        const sent = await webNano.send({ to: payTo, amountRaw, memo });
+        if (typeof sent?.hash === "string" && isValidBlockHash(sent.hash)) {
+          sentProof = {
+            hash: sent.hash.trim().toUpperCase(),
+            block: sent.block,
+          };
+          const autoRes = await trySubmitProof(sentProof);
+          if (autoRes.ok) {
+            return autoRes;
+          }
+          // Payment ALREADY broadcast! Preserve sentProof and open modal in retry-verification mode.
+          initialError = `Payment sent, but verification failed (HTTP ${autoRes.status})`;
+          try {
+            const errBody = (await autoRes.clone().json()) as {
+              error?: string;
+              code?: string;
+            };
+            if (errBody.error) initialError = errBody.error;
+            if (errBody.code && TERMINAL_ERROR_CODES.has(errBody.code)) {
+              initialTerminalError = true;
+            }
+          } catch {
+            // Keep HTTP error message
+          }
+        }
+      } catch (err) {
+        if (sentProof) {
+          // webNano.send() succeeded; trySubmitProof() threw network error — preserve proof!
+          initialError =
+            err instanceof Error
+              ? `Payment sent, retry verification: ${err.message}`
+              : "Payment sent, but network error occurred during verification.";
+        }
+        // Otherwise user rejected / locked / over cap — fall through cleanly to modal.
+      }
+    }
+
     return new Promise<Response>((resolve, reject) => {
       let settled = false;
-      let terminalError = false;
+      let terminalError = initialTerminalError;
       let submitting = false;
+      let awaitingWebNano = false;
+      let expiredWhileAwaiting = false;
       let stopWs: (() => void) | null = null;
       let countdownTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -163,6 +277,20 @@ export function createNano402BrowserFetch(
         "margin:0 0 12px;font-size:20px;font-weight:700;color:#38bdf8";
       amountEl.title = `${amountRaw} raw`;
       amountEl.textContent = `${amountXno} XNO`;
+
+      let webNanoBtn: HTMLButtonElement | null = null;
+      if (webNano) {
+        webNanoBtn = document.createElement("button");
+        webNanoBtn.type = "button";
+        webNanoBtn.style.cssText =
+          "width:100%;padding:10px 14px;margin:0 0 12px;border-radius:10px;border:none;background:#10b981;color:#022c22;font-size:13px;font-weight:700;cursor:pointer";
+        webNanoBtn.textContent = sentProof
+          ? "Retry Verification (Already Paid)"
+          : "Pay with WebNano (1-Click)";
+        if (terminalError) {
+          webNanoBtn.disabled = true;
+        }
+      }
 
       const qrWrap = document.createElement("div");
       qrWrap.style.cssText =
@@ -211,11 +339,18 @@ export function createNano402BrowserFetch(
       actionsRow.appendChild(copyBtn);
       actionsRow.appendChild(walletLink);
 
+      const idleStatusText = () =>
+        terminalError
+          ? "This challenge is no longer valid. Cancel and retry."
+          : sentProof
+            ? "Payment already sent — click Retry Verification above."
+            : wsUrl
+              ? "Listening live for your Nano confirmation..."
+              : "After sending, paste your 64-character block hash below.";
+
       const statusEl = document.createElement("p");
       statusEl.style.cssText = "margin:0 0 8px;font-size:12px;color:#94a3b8";
-      statusEl.textContent = wsUrl
-        ? "Connecting to live confirmation feed..."
-        : "After sending, paste your 64-character block hash below.";
+      statusEl.textContent = idleStatusText();
 
       const timerEl = document.createElement("p");
       timerEl.style.cssText = "margin:0 0 12px;font-size:11px;color:#64748b";
@@ -228,6 +363,9 @@ export function createNano402BrowserFetch(
       hashInput.placeholder = "Block hash (64 hex chars)";
       hashInput.autocomplete = "off";
       hashInput.spellcheck = false;
+      if (sentProof) {
+        hashInput.value = sentProof.hash;
+      }
       hashInput.style.cssText =
         "flex:1;min-width:0;padding:8px 10px;border-radius:8px;border:1px solid #334155;background:#020617;color:#f8fafc;font-size:12px;font-family:ui-monospace,monospace";
 
@@ -236,6 +374,9 @@ export function createNano402BrowserFetch(
       verifyBtn.style.cssText =
         "padding:8px 12px;border-radius:8px;border:none;background:#10b981;color:#022c22;font-size:12px;font-weight:700;cursor:pointer;white-space:nowrap";
       verifyBtn.textContent = "Verify & Unlock";
+      if (terminalError) {
+        verifyBtn.disabled = true;
+      }
 
       form.appendChild(hashInput);
       form.appendChild(verifyBtn);
@@ -243,6 +384,9 @@ export function createNano402BrowserFetch(
       const errorEl = document.createElement("p");
       errorEl.style.cssText =
         "margin:0 0 8px;font-size:12px;color:#fb7185;min-height:16px";
+      if (initialError) {
+        errorEl.textContent = initialError;
+      }
 
       const cancelBtn = document.createElement("button");
       cancelBtn.type = "button";
@@ -250,9 +394,9 @@ export function createNano402BrowserFetch(
         "background:none;border:1px solid #334155;color:#cbd5e1;padding:6px 14px;border-radius:8px;font-size:12px;cursor:pointer";
       cancelBtn.textContent = "Cancel";
 
-      for (const el of [
-        titleEl,
-        amountEl,
+      const elements: HTMLElement[] = [titleEl, amountEl];
+      if (webNanoBtn) elements.push(webNanoBtn);
+      elements.push(
         qrWrap,
         addrEl,
         actionsRow,
@@ -260,8 +404,9 @@ export function createNano402BrowserFetch(
         timerEl,
         form,
         errorEl,
-        cancelBtn,
-      ]) {
+        cancelBtn
+      );
+      for (const el of elements) {
         card.appendChild(el);
       }
       modal.appendChild(card);
@@ -297,37 +442,29 @@ export function createNano402BrowserFetch(
         reject(err);
       };
 
-      const submitHash = async (rawHash: string) => {
-        if (settled || terminalError || submitting) return;
-        const hash = rawHash.trim().toUpperCase();
-        if (!isValidBlockHash(hash)) {
+      const submitProof = async (proof: {
+        hash?: string;
+        block?: NanoSignedStateBlock;
+      }) => {
+        if (settled || terminalError || submitting || awaitingWebNano) return;
+        const hash = proof.hash?.trim().toUpperCase();
+        if (!hash || !isValidBlockHash(hash)) {
           errorEl.textContent = "Please enter a valid 64-character hex block hash.";
           return;
         }
 
+        // Preserve signed block if manual retry matches the already-sent WebNano proof.
+        const block =
+          proof.block ?? (sentProof?.hash === hash ? sentProof.block : undefined);
+
         submitting = true;
         errorEl.textContent = "";
         verifyBtn.disabled = true;
+        if (webNanoBtn) webNanoBtn.disabled = true;
         statusEl.textContent = "Verifying confirmed payment on Nano ledger...";
 
         try {
-          const payload: PaymentPayload = {
-            x402Version: 2,
-            accepted,
-            payload: { hash, challengeId },
-            resource: decoded.value.resource,
-          };
-
-          const retryHeaders = buildMergedHeaders(retryInput, init, {
-            "PAYMENT-SIGNATURE": encodeBase64Json(payload),
-          });
-          const nextRetryInput = (
-            retryInput instanceof Request ? retryInput.clone() : retryInput
-          ) as RequestInfo | URL;
-          const retryRes = await baseFetch(nextRetryInput, {
-            ...init,
-            headers: retryHeaders,
-          });
+          const retryRes = await trySubmitProof({ hash, block });
 
           if (retryRes.ok) {
             settled = true;
@@ -355,27 +492,82 @@ export function createNano402BrowserFetch(
             terminalError = true;
             stopListening();
             verifyBtn.disabled = true;
+            if (webNanoBtn) webNanoBtn.disabled = true;
             statusEl.textContent = "This challenge is no longer valid. Cancel and retry.";
             return;
           }
 
-          statusEl.textContent = wsUrl
-            ? "Waiting for a valid confirmation..."
-            : "Check the hash and try again.";
+          statusEl.textContent = idleStatusText();
         } catch (err) {
           errorEl.textContent =
             err instanceof Error ? err.message : "Network error while verifying";
+          statusEl.textContent = idleStatusText();
         } finally {
           submitting = false;
-          if (!settled && !terminalError) {
+          if (!settled && !terminalError && !awaitingWebNano) {
             verifyBtn.disabled = false;
+            if (webNanoBtn) {
+              webNanoBtn.textContent = sentProof
+                ? "Retry Verification (Already Paid)"
+                : "Pay with WebNano (1-Click)";
+              webNanoBtn.disabled = false;
+            }
           }
         }
       };
 
+      if (webNanoBtn && webNano) {
+        webNanoBtn.onclick = async () => {
+          if (settled || terminalError || submitting || awaitingWebNano) return;
+
+          // CRITICAL: If payment was already sent, ONLY retry proof verification — NEVER send again!
+          if (sentProof) {
+            await submitProof(sentProof);
+            return;
+          }
+
+          awaitingWebNano = true;
+          errorEl.textContent = "";
+          webNanoBtn!.disabled = true;
+          verifyBtn.disabled = true;
+          hashInput.disabled = true;
+          statusEl.textContent = "Waiting for WebNano confirmation...";
+
+          try {
+            const sent = await webNano.send({ to: payTo, amountRaw, memo });
+            if (typeof sent?.hash !== "string" || !isValidBlockHash(sent.hash)) {
+              throw new Error("WebNano returned an invalid block hash");
+            }
+            sentProof = {
+              hash: sent.hash.trim().toUpperCase(),
+              block: sent.block,
+            };
+            hashInput.value = sentProof.hash;
+            webNanoBtn!.textContent = "Retry Verification (Already Paid)";
+            awaitingWebNano = false;
+            hashInput.disabled = false;
+            await submitProof(sentProof);
+          } catch (err) {
+            awaitingWebNano = false;
+            hashInput.disabled = false;
+            if (expiredWhileAwaiting && !sentProof) {
+              fail(new Error("Payment challenge expired"));
+              return;
+            }
+            errorEl.textContent =
+              err instanceof Error ? err.message : "WebNano payment cancelled";
+            statusEl.textContent = idleStatusText();
+            if (!settled && !terminalError) {
+              webNanoBtn!.disabled = false;
+              verifyBtn.disabled = false;
+            }
+          }
+        };
+      }
+
       form.onsubmit = (e) => {
         e.preventDefault();
-        void submitHash(hashInput.value);
+        void submitProof({ hash: hashInput.value });
       };
 
       cancelBtn.onclick = () => {
@@ -393,17 +585,21 @@ export function createNano402BrowserFetch(
         const secs = remaining % 60;
         timerEl.textContent = `Challenge expires in ${mins}:${secs.toString().padStart(2, "0")}`;
         if (remaining <= 0) {
+          // Defer closing while WebNano send() is in flight so a confirmed payment proof isn't silently dropped.
+          if (awaitingWebNano || sentProof) {
+            expiredWhileAwaiting = true;
+            return;
+          }
           fail(new Error("Payment challenge expired"));
         }
       };
 
       updateCountdown();
-      // Guard against already-expired challenge leaking interval & WebSocket.
       if (settled) return;
 
       countdownTimer = setInterval(updateCountdown, 1000);
 
-      if (wsUrl) {
+      if (wsUrl && !terminalError && !sentProof) {
         stopWs = watchAccountConfirmations(
           wsUrl,
           payTo,
@@ -411,16 +607,16 @@ export function createNano402BrowserFetch(
             const matchesAmount = exactAmount
               ? confirmedAmount === amountBigInt
               : confirmedAmount >= amountBigInt;
-            if (matchesAmount) {
+            if (matchesAmount && !awaitingWebNano && !sentProof) {
               hashInput.value = hash;
-              void submitHash(hash);
+              void submitProof({ hash });
             }
           },
           {
             onlySend: true,
             matchDestination: true,
             onStateChange: (state) => {
-              if (submitting || settled) return;
+              if (submitting || awaitingWebNano || settled || terminalError) return;
               if (state === "open") {
                 statusEl.textContent = "Listening live for your Nano confirmation...";
               } else if (state === "connecting") {

@@ -293,4 +293,202 @@ describe("widget, QR endpoint, and demo page routes", () => {
     );
     expect(misconfigQr.status).toBe(500);
   });
+
+  it("integrates with window.nano (1-click button and autoPayWithWebNano)", async () => {
+    const dom = installMinimalDom();
+    restoreDom = dom.restore;
+
+    const sentParams: Array<Record<string, unknown>> = [];
+    const prevWin = (globalThis as Record<string, unknown>).window;
+    (globalThis as Record<string, unknown>).window = {
+      nano: {
+        isWebNano: true,
+        async send(params: Record<string, unknown>) {
+          sentParams.push(params);
+          return { hash: "C".repeat(64) };
+        },
+      },
+    };
+
+    try {
+      const prHeader = encodePaymentRequired({
+        x402Version: 2,
+        resource: { url: "https://example.com/api/paid", description: "Test item" },
+        accepts: [
+          {
+            scheme: "exact",
+            network: "nano:mainnet",
+            asset: "XNO",
+            amount: "100000",
+            payTo: MERCHANT,
+            maxTimeoutSeconds: 120,
+            extra: {
+              challengeId: "wn-chal",
+              expiresAt: Math.floor(Date.now() / 1000) + 120,
+            },
+          },
+        ],
+      });
+
+      // 1. autoPayWithWebNano pays in 0 clicks without opening modal
+      let calls = 0;
+      const autoFetch = createNano402BrowserFetch({
+        autoPayWithWebNano: true,
+        fetchImpl: async () => {
+          calls += 1;
+          if (calls === 1) {
+            return new Response("pay", {
+              status: 402,
+              headers: { "PAYMENT-REQUIRED": prHeader },
+            });
+          }
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        },
+      });
+      const autoRes = await autoFetch("https://example.com/api/paid");
+      expect(autoRes.status).toBe(200);
+      expect(sentParams).toHaveLength(1);
+      expect(sentParams[0]).toMatchObject({ to: MERCHANT, amountRaw: "100000" });
+      expect(dom.body.children).toHaveLength(0);
+
+      // 2. Modal shows "Pay with WebNano (1-Click)" button and submits hash on click
+      calls = 0;
+      const btnFetch = createNano402BrowserFetch({
+        fetchImpl: async () => {
+          calls += 1;
+          if (calls === 1) {
+            return new Response("pay", {
+              status: 402,
+              headers: { "PAYMENT-REQUIRED": prHeader },
+            });
+          }
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        },
+      });
+      const p = btnFetch("https://example.com/api/paid");
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const wnBtn = dom.body.findAll(
+        (el) => el.tagName === "BUTTON" && el.textContent.includes("WebNano")
+      )[0];
+      expect(wnBtn).toBeTruthy();
+      await wnBtn.onclick?.({});
+      expect((await p).status).toBe(200);
+      expect(sentParams).toHaveLength(2);
+
+      // 3. autoPayWithWebNano when send() succeeds on-chain but server returns 503:
+      // MUST preserve proof and NEVER call webNano.send() a second time on retry!
+      sentParams.length = 0;
+      let retryCalls = 0;
+      const seenPayloads: Array<{ hash?: string; block?: unknown }> = [];
+      const preserveFetch = createNano402BrowserFetch({
+        autoPayWithWebNano: true,
+        fetchImpl: async (_input, init) => {
+          retryCalls += 1;
+          const sig = new Headers(init?.headers).get("PAYMENT-SIGNATURE");
+          if (sig) {
+            const parsed = JSON.parse(atob(sig)) as {
+              payload: { hash?: string; block?: unknown };
+            };
+            seenPayloads.push(parsed.payload);
+          }
+          if (retryCalls === 1) {
+            return new Response("pay", {
+              status: 402,
+              headers: { "PAYMENT-REQUIRED": prHeader },
+            });
+          }
+          if (retryCalls === 2) {
+            return new Response(JSON.stringify({ error: "RPC temporarily down" }), {
+              status: 503,
+            });
+          }
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        },
+      });
+      const preservePromise = preserveFetch("https://example.com/api/paid");
+      await new Promise((r) => setTimeout(r, 10));
+
+      expect(sentParams).toHaveLength(1);
+      const retryBtn = dom.body.findAll(
+        (el) =>
+          el.tagName === "BUTTON" && el.textContent.includes("Retry Verification")
+      )[0];
+      expect(retryBtn).toBeTruthy();
+      await retryBtn.onclick?.({});
+      expect((await preservePromise).status).toBe(200);
+      // CRITICAL: STILL only 1 on-chain send!
+      expect(sentParams).toHaveLength(1);
+      expect(seenPayloads[1].hash).toBe("C".repeat(64));
+
+      // 4. autoPayWithWebNano rejects expired challenge BEFORE calling webNano.send()
+      sentParams.length = 0;
+      const expHeader = encodePaymentRequired({
+        x402Version: 2,
+        resource: { url: "https://example.com/api/paid" },
+        accepts: [
+          {
+            scheme: "exact",
+            network: "nano:mainnet",
+            asset: "XNO",
+            amount: "100000",
+            payTo: MERCHANT,
+            maxTimeoutSeconds: 120,
+            extra: { expiresAt: Math.floor(Date.now() / 1000) - 10 },
+          },
+        ],
+      });
+      const expFetch = createNano402BrowserFetch({
+        autoPayWithWebNano: true,
+        fetchImpl: async () =>
+          new Response("pay", {
+            status: 402,
+            headers: { "PAYMENT-REQUIRED": expHeader },
+          }),
+      });
+      await expect(expFetch("https://example.com/api/paid")).rejects.toThrow(
+        /expired/i
+      );
+      expect(sentParams).toHaveLength(0);
+
+      // 5. autoPayWithWebNano does NOT trigger WebNano for nano:test challenges
+      const testHeader = encodePaymentRequired({
+        x402Version: 2,
+        resource: { url: "https://example.com/api/paid" },
+        accepts: [
+          {
+            scheme: "exact",
+            network: "nano:test",
+            asset: "XNO",
+            amount: "100000",
+            payTo: MERCHANT,
+            maxTimeoutSeconds: 120,
+            extra: { expiresAt: Math.floor(Date.now() / 1000) + 120 },
+          },
+        ],
+      });
+      const testFetch = createNano402BrowserFetch({
+        autoPayWithWebNano: true,
+        fetchImpl: async () =>
+          new Response("pay", {
+            status: 402,
+            headers: { "PAYMENT-REQUIRED": testHeader },
+          }),
+      });
+      const testPromise = testFetch("https://example.com/api/paid");
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(sentParams).toHaveLength(0);
+      expect(
+        dom.body.findAll(
+          (el) => el.tagName === "BUTTON" && el.textContent.includes("WebNano")
+        )
+      ).toHaveLength(0);
+      dom.dispatchKey("Escape");
+      await expect(testPromise).rejects.toThrow(/cancelled/i);
+    } finally {
+      (globalThis as Record<string, unknown>).window = prevWin;
+    }
+  });
 });
