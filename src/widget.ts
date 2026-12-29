@@ -31,6 +31,8 @@ export interface Nano402WidgetOptions {
   wsUrl?: string;
   /** Optional fallback endpoint returning { found: boolean, hash?: string } for mobile/Natrium resume. */
   pollUrl?: string;
+  /** Optional WebNano Web/Mobile PWA base URL for exact-raw popup payments when window.nano is absent. */
+  webWalletUrl?: string;
   fetchImpl?: typeof fetch;
   title?: string;
   /** Attempt window.nano.send() before opening the modal (great for auto-approved sites). Defaults to false. */
@@ -82,6 +84,31 @@ function isSafePollUrl(url: string): boolean {
   } catch {
     return false;
   }
+}
+
+function normalizeSafeWebWalletUrl(url: string): { base: string; origin: string } | null {
+  try {
+    const parsed = new URL(url);
+    const isHttps = parsed.protocol === "https:";
+    const isLocalHttp =
+      parsed.protocol === "http:" &&
+      (parsed.hostname === "localhost" ||
+        parsed.hostname === "127.0.0.1" ||
+        parsed.hostname === "[::1]");
+    if (!isHttps && !isLocalHttp) return null;
+    return { base: parsed.toString().replace(/\/+$/, ""), origin: parsed.origin };
+  } catch {
+    return null;
+  }
+}
+
+function randomReqId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  const bytes = new Uint8Array(12);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 function buildMergedHeaders(
@@ -194,6 +221,17 @@ export function createNano402BrowserFetch(
     const pollUrl = rawPollUrl && isSafePollUrl(rawPollUrl) ? rawPollUrl : undefined;
     const challengeSince = Math.max(0, expiresAt - accepted.maxTimeoutSeconds);
 
+    const windowWebWalletUrl =
+      typeof window !== "undefined"
+        ? ((window as unknown as { NANO402_WEB_WALLET_URL?: string })
+            .NANO402_WEB_WALLET_URL ?? undefined)
+        : undefined;
+    const rawWebWalletUrl = defaultOpts.webWalletUrl ?? windowWebWalletUrl;
+    const webWalletTarget =
+      accepted.network === "nano:mainnet" && rawWebWalletUrl
+        ? normalizeSafeWebWalletUrl(rawWebWalletUrl)
+        : null;
+
     const nanoUri = `nano:${encodeURIComponent(payTo)}?amount=${encodeURIComponent(amountRaw)}`;
     const qrSvg = renderPaymentQrSvg(nanoUri);
 
@@ -280,6 +318,8 @@ export function createNano402BrowserFetch(
       let countdownTimer: ReturnType<typeof setInterval> | null = null;
       let pollTimer: ReturnType<typeof setInterval> | null = null;
       let polling = false;
+      let activeWebWalletReqId: string | null = null;
+      let onWebWalletMessage: ((evt: MessageEvent) => void) | null = null;
 
       const modal = document.createElement("div");
       modal.setAttribute("role", "dialog");
@@ -312,6 +352,20 @@ export function createNano402BrowserFetch(
           : "Pay with WebNano (1-Click)";
         if (terminalError) {
           webNanoBtn.disabled = true;
+        }
+      }
+
+      let webWalletBtn: HTMLButtonElement | null = null;
+      if (!webNano && webWalletTarget) {
+        webWalletBtn = document.createElement("button");
+        webWalletBtn.type = "button";
+        webWalletBtn.style.cssText =
+          "width:100%;padding:10px 14px;margin:0 0 12px;border-radius:10px;border:none;background:#10b981;color:#022c22;font-size:13px;font-weight:700;cursor:pointer";
+        webWalletBtn.textContent = sentProof
+          ? "Retry Verification (Already Paid)"
+          : "Pay with WebNano Web (Exact Raw)";
+        if (terminalError) {
+          webWalletBtn.disabled = true;
         }
       }
 
@@ -419,6 +473,7 @@ export function createNano402BrowserFetch(
 
       const elements: HTMLElement[] = [titleEl, amountEl];
       if (webNanoBtn) elements.push(webNanoBtn);
+      if (webWalletBtn) elements.push(webWalletBtn);
       elements.push(
         qrWrap,
         addrEl,
@@ -497,8 +552,17 @@ export function createNano402BrowserFetch(
         }
       };
 
+      const detachWebWalletListener = () => {
+        if (onWebWalletMessage && typeof window !== "undefined") {
+          window.removeEventListener("message", onWebWalletMessage);
+          onWebWalletMessage = null;
+        }
+        activeWebWalletReqId = null;
+      };
+
       const cleanup = () => {
         stopListening();
+        detachWebWalletListener();
         if (countdownTimer !== null) {
           clearInterval(countdownTimer);
           countdownTimer = null;
@@ -538,6 +602,7 @@ export function createNano402BrowserFetch(
         errorEl.textContent = "";
         verifyBtn.disabled = true;
         if (webNanoBtn) webNanoBtn.disabled = true;
+        if (webWalletBtn) webWalletBtn.disabled = true;
         statusEl.textContent = "Verifying confirmed payment on Nano ledger...";
 
         try {
@@ -570,6 +635,7 @@ export function createNano402BrowserFetch(
             stopListening();
             verifyBtn.disabled = true;
             if (webNanoBtn) webNanoBtn.disabled = true;
+            if (webWalletBtn) webWalletBtn.disabled = true;
             statusEl.textContent = "This challenge is no longer valid. Cancel and retry.";
             return;
           }
@@ -588,6 +654,12 @@ export function createNano402BrowserFetch(
                 ? "Retry Verification (Already Paid)"
                 : "Pay with WebNano (1-Click)";
               webNanoBtn.disabled = false;
+            }
+            if (webWalletBtn) {
+              webWalletBtn.textContent = sentProof
+                ? "Retry Verification (Already Paid)"
+                : "Pay with WebNano Web (Exact Raw)";
+              webWalletBtn.disabled = false;
             }
           }
         }
@@ -639,6 +711,96 @@ export function createNano402BrowserFetch(
               verifyBtn.disabled = false;
             }
           }
+        };
+      }
+
+      if (webWalletBtn && webWalletTarget) {
+        webWalletBtn.onclick = () => {
+          if (settled || terminalError || submitting || awaitingWebNano) return;
+
+          // If payment was already broadcast, ONLY retry verification — NEVER open wallet again!
+          if (sentProof) {
+            void submitProof(sentProof);
+            return;
+          }
+
+          detachWebWalletListener();
+          const reqId = randomReqId();
+          activeWebWalletReqId = reqId;
+          errorEl.textContent = "";
+
+          onWebWalletMessage = (evt: MessageEvent) => {
+            if (settled || terminalError) return;
+            if (evt.origin !== webWalletTarget.origin) return;
+            const data = evt.data as
+              | {
+                  type?: string;
+                  reqId?: string;
+                  ok?: boolean;
+                  hash?: string;
+                  block?: NanoSignedStateBlock;
+                  error?: string;
+                }
+              | null;
+            if (
+              !data ||
+              data.type !== "webnano-pay-result" ||
+              data.reqId !== activeWebWalletReqId
+            ) {
+              return;
+            }
+
+            detachWebWalletListener();
+            awaitingWebNano = false;
+            hashInput.disabled = false;
+
+            if (data.ok === true && typeof data.hash === "string" && isValidBlockHash(data.hash)) {
+              sentProof = {
+                hash: data.hash.trim().toUpperCase(),
+                block: data.block,
+              };
+              hashInput.value = sentProof.hash;
+              webWalletBtn!.textContent = "Retry Verification (Already Paid)";
+              void submitProof(sentProof);
+              return;
+            }
+
+            if (expiredWhileAwaiting && !sentProof) {
+              fail(new Error("Payment challenge expired"));
+              return;
+            }
+            errorEl.textContent = data.error || "WebNano Web payment cancelled";
+            statusEl.textContent = idleStatusText();
+            if (!settled && !terminalError) {
+              webWalletBtn!.disabled = false;
+              verifyBtn.disabled = false;
+            }
+          };
+
+          window.addEventListener("message", onWebWalletMessage);
+
+          const params = new URLSearchParams({
+            action: "pay",
+            to: payTo,
+            amountRaw,
+            memo,
+            origin: window.location.origin,
+            reqId,
+          });
+          const payUrl = `${webWalletTarget.base}/?${params.toString()}`;
+          const popup = window.open(payUrl, "webnano_pay", "width=440,height=720");
+          if (!popup) {
+            detachWebWalletListener();
+            errorEl.textContent =
+              "Popup blocked. Allow popups or scan the QR code with WebNano Mobile.";
+            return;
+          }
+
+          awaitingWebNano = true;
+          webWalletBtn!.disabled = true;
+          verifyBtn.disabled = true;
+          hashInput.disabled = true;
+          statusEl.textContent = "Waiting for WebNano Web approval...";
         };
       }
 

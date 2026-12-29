@@ -17,6 +17,7 @@ const WEBNANO_CHROME_ZIP =
   "https://github.com/TruckerMatt/webnano/releases/download/v0.1.0/webnano-v0.1.0-chrome.zip";
 const WEBNANO_FIREFOX_ZIP =
   "https://github.com/TruckerMatt/webnano/releases/download/v0.1.0/webnano-v0.1.0-firefox.zip";
+const WEBNANO_WEB_WALLET_URL = "https://webnano-wallet.betatestermatt.workers.dev";
 const NANO402_REPO_URL = "https://github.com/TruckerMatt/nano402";
 const WEBNANO_REPO_URL = "https://github.com/TruckerMatt/webnano";
 
@@ -492,8 +493,9 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
         </ol>
       </div>
       <div id="webnano-actions" class="banner-actions">
-        <a class="btn-link green" href="${WEBNANO_CHROME_ZIP}" target="_blank" rel="noopener noreferrer">Download Chrome ZIP (v0.1.0)</a>
-        <a class="btn-link secondary" href="${WEBNANO_FIREFOX_ZIP}" target="_blank" rel="noopener noreferrer">Download Firefox ZIP (v0.1.0)</a>
+        <a class="btn-link green" href="${WEBNANO_WEB_WALLET_URL}" target="_blank" rel="noopener noreferrer">Open WebNano Web / Mobile Wallet</a>
+        <a class="btn-link secondary" href="${WEBNANO_CHROME_ZIP}" target="_blank" rel="noopener noreferrer">Chrome ZIP (v0.1.0)</a>
+        <a class="btn-link secondary" href="${WEBNANO_FIREFOX_ZIP}" target="_blank" rel="noopener noreferrer">Firefox ZIP (v0.1.0)</a>
       </div>
     </section>
 
@@ -635,8 +637,9 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
   <script>
     window.NANO402_CONFIG = ${safeJsonForScript(config)};
     window.NANO402_POLL_URL = "/api/check-payment";
+    window.NANO402_WEB_WALLET_URL = ${safeJsonForScript(WEBNANO_WEB_WALLET_URL)};
   </script>
-  <script src="/nano402-widget.js?v=2"></script>
+  <script src="/nano402-widget.js?v=3"></script>
   <script>
     (function () {
       const cfg = window.NANO402_CONFIG;

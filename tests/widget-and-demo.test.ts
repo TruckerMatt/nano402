@@ -654,6 +654,127 @@ describe("widget, QR endpoint, and demo page routes", () => {
     }
   });
 
+  it("integrates with WebNano Web popup (origin/reqId checks and double-spend proof retry)", async () => {
+    const dom = installMinimalDom();
+    restoreDom = dom.restore;
+
+    const msgListeners: Array<(evt: MessageEvent) => void> = [];
+    let openCalls = 0;
+    let openedUrl = "";
+    const prevWin = (globalThis as Record<string, unknown>).window;
+    (globalThis as Record<string, unknown>).window = {
+      location: { origin: "https://demo.example" },
+      addEventListener: (type: string, fn: (evt: MessageEvent) => void) => {
+        if (type === "message") msgListeners.push(fn);
+      },
+      removeEventListener: (type: string, fn: (evt: MessageEvent) => void) => {
+        const idx = msgListeners.indexOf(fn);
+        if (idx >= 0) msgListeners.splice(idx, 1);
+      },
+      open: (url: string) => {
+        openCalls += 1;
+        openedUrl = url;
+        return { closed: false };
+      },
+    };
+
+    try {
+      const prHeader = encodePaymentRequired({
+        x402Version: 2,
+        resource: { url: "https://demo.example/api/paid", description: "Item" },
+        accepts: [
+          {
+            scheme: "exact",
+            network: "nano:mainnet",
+            asset: "XNO",
+            amount: "10000000000000027951636102477",
+            payTo: MERCHANT,
+            maxTimeoutSeconds: 120,
+            extra: {
+              challengeId: "web-chal",
+              expiresAt: Math.floor(Date.now() / 1000) + 120,
+            },
+          },
+        ],
+      });
+
+      let calls = 0;
+      const webFetch = createNano402BrowserFetch({
+        webWalletUrl: "https://webnano-wallet.example",
+        fetchImpl: async () => {
+          calls += 1;
+          if (calls === 1) {
+            return new Response("pay", {
+              status: 402,
+              headers: { "PAYMENT-REQUIRED": prHeader },
+            });
+          }
+          if (calls === 2) {
+            return new Response(JSON.stringify({ error: "Temporary 503" }), {
+              status: 503,
+            });
+          }
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        },
+      });
+
+      const p = webFetch("https://demo.example/api/paid");
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const btn = dom.body.findAll(
+        (el) =>
+          el.tagName === "BUTTON" && el.textContent.includes("Pay with WebNano Web")
+      )[0];
+      expect(btn).toBeTruthy();
+
+      btn.onclick?.({});
+      expect(openCalls).toBe(1);
+      const parsed = new URL(openedUrl);
+      expect(parsed.searchParams.get("amountRaw")).toBe(
+        "10000000000000027951636102477"
+      );
+      const reqId = parsed.searchParams.get("reqId")!;
+
+      // Spoofed origin MUST be ignored
+      for (const fn of [...msgListeners]) {
+        fn({
+          origin: "https://evil.example",
+          data: { type: "webnano-pay-result", reqId, ok: true, hash: "A".repeat(64) },
+        } as MessageEvent);
+      }
+      expect(calls).toBe(1);
+
+      // Mismatched reqId MUST be ignored
+      for (const fn of [...msgListeners]) {
+        fn({
+          origin: "https://webnano-wallet.example",
+          data: { type: "webnano-pay-result", reqId: "wrong", ok: true, hash: "A".repeat(64) },
+        } as MessageEvent);
+      }
+      expect(calls).toBe(1);
+
+      // Valid origin + matching reqId triggers verification (returns 503)
+      for (const fn of [...msgListeners]) {
+        fn({
+          origin: "https://webnano-wallet.example",
+          data: { type: "webnano-pay-result", reqId, ok: true, hash: "D".repeat(64) },
+        } as MessageEvent);
+      }
+      await new Promise((r) => setTimeout(r, 15));
+      expect(calls).toBe(2);
+      expect(btn.textContent).toContain("Retry Verification");
+
+      // Clicking retry MUST NOT reopen wallet popup (zero double-spend!)
+      btn.onclick?.({});
+      const finalRes = await p;
+      expect(finalRes.status).toBe(200);
+      expect(openCalls).toBe(1);
+    } finally {
+      (globalThis as Record<string, unknown>).window = prevWin;
+    }
+  });
+
   it("integrates with window.nano (1-click button and autoPayWithWebNano)", async () => {
     const dom = installMinimalDom();
     restoreDom = dom.restore;
