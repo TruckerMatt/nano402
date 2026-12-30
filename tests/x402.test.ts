@@ -18,7 +18,7 @@ import {
   verifyAndSettleNanoPayment,
   xnoToRaw,
 } from "../src/x402";
-import { MERCHANT, MERCHANT_XRB, OTHER, PAYER, REP, makeValidBlock } from "./fixtures";
+import { MERCHANT, MERCHANT_XRB, OTHER, PAYER, REP, makeValidBlock, seedPayment } from "./fixtures";
 
 const HASH_A = "A".repeat(64);
 const PRICE_RAW = xnoToRaw("0.0001");
@@ -177,11 +177,8 @@ describe("base64 JSON and x402 v2 header codecs", () => {
 describe("verifyAndSettleNanoPayment", () => {
   it("verifies a confirmed signed send block", async () => {
     const rpc = new MockNanoRpcClient();
-    const { block, hash } = makeValidBlock();
     const now = 1700000000;
-    rpc.registerValidBlock(hash, {
-      block,
-      amount: PRICE_RAW.toString(),
+    const { block, hash } = seedPayment(rpc, PRICE_RAW.toString(), {
       local_timestamp: now.toString(),
     });
 
@@ -208,11 +205,7 @@ describe("verifyAndSettleNanoPayment", () => {
 
   it("enforces exactAmount when enabled", async () => {
     const rpc = new MockNanoRpcClient();
-    const { block, hash } = makeValidBlock();
-    rpc.registerValidBlock(hash, {
-      block,
-      amount: (PRICE_RAW + 1n).toString(),
-    });
+    const { block, hash } = seedPayment(rpc, (PRICE_RAW + 1n).toString());
 
     const mismatch = await verifyAndSettleNanoPayment(
       rpc,
@@ -250,12 +243,8 @@ describe("verifyAndSettleNanoPayment", () => {
 
   it("handles Old block WITHOUT proof.hash by computing state block hash locally", async () => {
     const rpc = new MockNanoRpcClient();
-    const { block, hash } = makeValidBlock();
-    rpc.registerValidBlock(hash, {
-      block,
-      amount: PRICE_RAW.toString(),
-      alreadyExistsOnProcess: true,
-      alreadyExistsError: "Old block",
+    const { block, hash } = seedPayment(rpc, PRICE_RAW.toString(), {
+      alreadyExistsOnProcess: true, alreadyExistsError: "Old block",
     });
 
     const result = await verifyAndSettleNanoPayment(
@@ -271,10 +260,7 @@ describe("verifyAndSettleNanoPayment", () => {
   it("rejects Old block when contents (including representative) do not match", async () => {
     const rpc = new MockNanoRpcClient();
     const { block: ledgerBlock, hash } = makeValidBlock({ representative: REP });
-    const { block: submittedBlock } = makeValidBlock({ representative: OTHER });
-    rpc.registerValidBlock(hash, {
-      block: ledgerBlock,
-      amount: PRICE_RAW.toString(),
+    const { block: submittedBlock } = seedPayment(rpc, PRICE_RAW.toString(), {
       alreadyExistsOnProcess: true,
     });
     rpc.setFailProcess("Old block");
@@ -291,12 +277,8 @@ describe("verifyAndSettleNanoPayment", () => {
 
   it("defaults strictTimestamp to true and rejects zero or missing local_timestamp when recency is checked", async () => {
     const rpc = new MockNanoRpcClient();
-    const { block, hash } = makeValidBlock();
     const now = 1700001000;
-
-    rpc.registerValidBlock(hash, {
-      block,
-      amount: PRICE_RAW.toString(),
+    const { block, hash } = seedPayment(rpc, PRICE_RAW.toString(), {
       local_timestamp: "0",
     });
 
@@ -330,11 +312,7 @@ describe("verifyAndSettleNanoPayment", () => {
 
   it("supports requireConfirmed: false, polling confirmation, and RPC_ERROR during polling", async () => {
     const rpc = new MockNanoRpcClient();
-    const { block, hash } = makeValidBlock();
-
-    rpc.registerValidBlock(hash, {
-      block,
-      amount: PRICE_RAW.toString(),
+    const { block, hash } = seedPayment(rpc, PRICE_RAW.toString(), {
       confirmed: false,
     });
     const unconfirmedOk = await verifyAndSettleNanoPayment(
@@ -408,29 +386,26 @@ describe("verifyAndSettleNanoPayment", () => {
       ).code
     ).toBe("WRONG_SUBTYPE");
 
-    rpc.registerValidBlock(hash, {
-      block: makeValidBlock({ link_as_account: PAYER }).block,
-      amount: PRICE_RAW.toString(),
-    });
+    // The node's own link_as_account claim does not matter, only the hashed link does.
+    const wrongPayee = seedPayment(rpc, PRICE_RAW, {}, OTHER);
+    wrongPayee.block.link_as_account = MERCHANT;
     expect(
       (
         await verifyAndSettleNanoPayment(
           rpc,
-          { hash },
+          { hash: wrongPayee.hash },
           { expectedPayTo: MERCHANT, expectedRawAmount: PRICE_RAW }
         )
       ).code
     ).toBe("DESTINATION_MISMATCH");
 
-    rpc.registerValidBlock(hash, {
-      block,
-      amount: (PRICE_RAW - 1n).toString(),
-    });
+    // The node claims the full amount; the verified blocks prove one raw less.
+    const underpaid = seedPayment(rpc, PRICE_RAW - 1n, { amount: PRICE_RAW.toString() });
     expect(
       (
         await verifyAndSettleNanoPayment(
           rpc,
-          { hash },
+          { hash: underpaid.hash },
           { expectedPayTo: MERCHANT, expectedRawAmount: PRICE_RAW }
         )
       ).code
@@ -439,11 +414,8 @@ describe("verifyAndSettleNanoPayment", () => {
 
   it("rejects stale blocks predating challenge or exceeding maxBlockAgeSeconds", async () => {
     const rpc = new MockNanoRpcClient();
-    const { block, hash } = makeValidBlock();
     const now = 1700001000;
-    rpc.registerValidBlock(hash, {
-      block,
-      amount: PRICE_RAW.toString(),
+    const { block, hash } = seedPayment(rpc, PRICE_RAW.toString(), {
       local_timestamp: (now - 1000).toString(),
     });
 

@@ -132,6 +132,7 @@ describe("HttpNanoRpcClient", () => {
     const client = new HttpNanoRpcClient(
       "https://rpc1.example.test, https://rpc2.example.test, https://rpc3.example.test",
       {
+        minAgreement: 1,
         fetchImpl: async (url) => {
           const u = String(url);
           called.push(u);
@@ -164,6 +165,7 @@ describe("HttpNanoRpcClient", () => {
     const client = new HttpNanoRpcClient(
       "https://rpc1.example.test, https://rpc2.example.test, https://rpc3.example.test",
       {
+        minAgreement: 1,
         fetchImpl: async (url) => {
           const u = String(url);
           called.push(u);
