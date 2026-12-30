@@ -82,7 +82,14 @@ const RETRYABLE_402_CODES = new Set(["NOT_CONFIRMED", "RPC_ERROR", "TIMESTAMP_MI
 
 async function readErrorBody(res: Response): Promise<{ error?: string; code?: string }> {
   try {
-    const body: unknown = await res.clone().json();
+    const body = (await res.clone().json()) as {
+      error?: string | { message?: string; data?: { code?: string } };
+      code?: string;
+    } | null;
+    // MCP gateways answer with a JSON-RPC error object that carries the code in error.data.
+    if (body && typeof body.error === "object" && body.error !== null) {
+      return { error: body.error.message, code: body.error.data?.code };
+    }
     return body && typeof body === "object" ? (body as { error?: string; code?: string }) : {};
   } catch {
     return {};

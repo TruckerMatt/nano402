@@ -129,6 +129,26 @@ describe("a client never pays twice for one request", () => {
     expect(seen[1]).toBe(seen[0]);
   });
 
+  it("understands error codes inside JSON-RPC bodies, as sent by MCP gateways", async () => {
+    const t = setup({ maxRetryDelayMs: 0 });
+    let refusals = 0;
+    const refuse = (code: string) =>
+      Response.json(
+        { jsonrpc: "2.0", id: 1, error: { code: -32002, message: "refused", data: { code } } },
+        { status: 402 }
+      );
+    t.state.before = (_path, paid) =>
+      paid && refusals++ < 2 ? refuse("NOT_CONFIRMED") : undefined;
+    expect((await t.client.fetch(URL_PAID)).status).toBe(200);
+    expect(refusals).toBe(3);
+
+    t.state.before = (_path, paid) => (paid ? refuse("CHALLENGE_MISMATCH") : undefined);
+    await expect(t.client.fetch(URL_PAID)).rejects.toMatchObject({
+      code: "PAYMENT_REJECTED",
+      message: "Payment was sent but refused: refused",
+    });
+  });
+
   it("reports a refused proof with its hash instead of paying again", async () => {
     const { client, pay, state } = setup();
     state.after = (_path, paid) =>
