@@ -4,7 +4,7 @@
 
 **Owner:** `TruckerMatt`  
 **Last Updated:** 2026-12-30  
-**Scope:** 10 shipped foundation projects + 1 planned project (Tier 1 Moonshots & Tier 2 High-Impact Tools)
+**Scope:** 11 shipped open-source projects (roadmap complete — Tier 1 Moonshots & Tier 2 High-Impact Tools)
 
 ---
 
@@ -22,6 +22,7 @@
 | **nano-zaps** (`v0.1.0`) | ✅ Shipped | [TruckerMatt/nano-zaps](https://github.com/TruckerMatt/nano-zaps) | `npx nano-zaps` *(NIP draft, verifier, OBS overlay & widget)* | Nostr × Nano Bridge: BIP-340 Schnorr `kind:9736`/`9737` zaps, replay-proof verifier, transparent XSS-safe OBS alert overlay, and WebNano creator embed widget |
 | **nano-mesh** (`v0.1.0`) | ✅ Shipped | [TruckerMatt/nano-mesh](https://github.com/TruckerMatt/nano-mesh) | `npx nano-mesh` *(router & worker CLI)* | Self-sustaining `Nano402` decentralized GPU PoW & quorum-checked RPC mesh with verify-before-pay feeless worker payouts |
 | **nano-frost** (`v0.1.0`) | ✅ Shipped | [TruckerMatt/nano-frost](https://github.com/TruckerMatt/nano-frost) | `npx nano-frost` *(SDK, CLI & blind relay)* | RFC 9591 FROST $t$-of-$n$ threshold signatures over Ed25519-BLAKE2b-512 with 2-round Pedersen DKG, burn-before-validate nonces, identifiable aborts, and X25519 encrypted ceremony relay |
+| **nano-stealth** (`v0.1.0`) | ✅ Shipped | [TruckerMatt/nano-stealth](https://github.com/TruckerMatt/nano-stealth) | `npx nano-stealth` *(SDK, CLI & announcement relay)* | 100% non-custodial L1-compatible Reusable Stealth Payment Codes (`nano_stealth1...`, BIP-350 Bech32m) with Ed25519-BLAKE2b-512 ECDH, 1-byte view tags, watch-only scanning, and AES-256-GCM memos *(Chaumian eCash intentionally omitted)* |
 
 ---
 
@@ -142,9 +143,9 @@ flowchart TD
 
 ---
 
-### 4. Practical Privacy Layer for Nano (Stealth Addresses & Chaumian eCash)
-- **Status:** `[ ] Planned`
-- **Proposed Repo:** `TruckerMatt/nano-privacy` (or split into `nano-stealth` and `nano-cash`)
+### 4. Practical Privacy Layer for Nano (Stealth Payment Codes — Non-Custodial Only)
+- **Status:** `[x] Shipped` — [TruckerMatt/nano-stealth](https://github.com/TruckerMatt/nano-stealth) *(Path A shipped; Path B Chaumian eCash intentionally omitted to keep the entire ecosystem 100% non-custodial)*
+- **Proposed Repo:** `TruckerMatt/nano-stealth`
 - **The Gap:** Previous privacy efforts (`CamoBanano` / `Camo Nano` and `Nanonymous`) are abandoned or inactive. Every public Nano address permanently exposes the owner's full balance and transaction graph on-chain.
 - **Technical Architecture (Two Complementary Paths):**
   - **Path A — Reusable Stealth Payment Codes (`nano_stealth1...`) [L1 Compatible]:**
