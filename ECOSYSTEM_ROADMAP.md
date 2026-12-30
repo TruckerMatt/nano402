@@ -4,7 +4,7 @@
 
 **Owner:** `TruckerMatt`  
 **Last Updated:** 2026-12-30  
-**Scope:** 6 shipped foundation projects + 5 planned projects (Tier 1 Moonshots & Tier 2 High-Impact Tools)
+**Scope:** 7 shipped foundation projects + 4 planned projects (Tier 1 Moonshots & Tier 2 High-Impact Tools)
 
 ---
 
@@ -18,6 +18,7 @@
 | **nano-devnet** (`v0.1.0`) | ✅ Shipped | [TruckerMatt/nano-devnet](https://github.com/TruckerMatt/nano-devnet) | `npx nano-devnet` *(local CLI & test lib)* | Anvil/Hardhat-style local Nano block-lattice simulator with real Ed25519/BLAKE2b verification, PoW, JSON-RPC, WebSockets, chaos testing, and built-in Explorer UI |
 | **@nano402/mcp-gateway** (`v0.1.0`) | ✅ Shipped | [TruckerMatt/nano402-mcp-gateway](https://github.com/TruckerMatt/nano402-mcp-gateway) | `npx @nano402/mcp-gateway` *(CLI & MCP server)* | Drop-in Nano402 paywall proxy for any stdio/HTTP MCP server + policy-capped AI agent spending wallet MCP server |
 | **nano-merchant-sidecar** (`v0.1.0`) | ✅ Shipped | [TruckerMatt/nano-merchant-sidecar](https://github.com/TruckerMatt/nano-merchant-sidecar) | `npx nano-merchant-sidecar` *(CLI, daemon & hosted checkout)* | Lightweight HD sub-address invoicing, auto-receive, cold-storage sweeping, hosted checkout UI, and HMAC-signed webhooks |
+| **nano-wallet-connect** (`v0.1.0`) | ✅ Shipped | [TruckerMatt/nano-wallet-connect](https://github.com/TruckerMatt/nano-wallet-connect) | `npx nano-nwc` *(spec, encrypted relay, wallet host & SDK)* | Open NWC-for-Nano spec (`nwc-nano://`), E2E encrypted relay (X25519 + HKDF-SHA256 + AES-256-GCM), atomic scoped spending policy engine, wallet host, and client SDK |
 
 ---
 
@@ -115,7 +116,7 @@ flowchart TD
 ---
 
 ### 3. Nano Wallet Connect ("NWC for Nano")
-- **Status:** `[ ] Planned`
+- **Status:** `[x] Shipped` — [TruckerMatt/nano-wallet-connect](https://github.com/TruckerMatt/nano-wallet-connect)
 - **Proposed Repo:** `TruckerMatt/nano-wallet-connect` (spec + SDK + relay + WebNano integration)
 - **The Gap:** Bitcoin Lightning + Nostr solved recurring subscriptions, streaming tips, and autonomous app allowances with **NWC (NIP-47)**—scan one QR code, grant a scoped spending budget (e.g., max `0.5 XNO/day`), and revoke in one tap. Nano has **no equivalent standard**, leaving apps stuck with manual popups per action or custodial prepaid balances.
 - **Technical Architecture:**
