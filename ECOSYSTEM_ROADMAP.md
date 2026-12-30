@@ -213,7 +213,7 @@ flowchart TD
 ### 7. Lightweight HD-Invoice & Auto-Receive Merchant Sidecar
 - **Status:** `[x] Shipped` — [TruckerMatt/nano-merchant-sidecar](https://github.com/TruckerMatt/nano-merchant-sidecar)
 - **Proposed Repo:** `TruckerMatt/nano-merchant-sidecar`
-- **The Gap:** Nano's 2-step `send`/`receive` state machine is one of the top developer complaints on Reddit. Using a single merchant address forces **unique decimal/wallet-offset hacks** (like `uniqueInvoiceMode: "wallet"`'s 99 micro-steps, which collide at high concurrency). Meanwhile, full BTCPay Server requires hosting a heavy Docker VPS stack.
+- **The Gap:** Nano's 2-step `send`/`receive` state machine is one of the top developer complaints on Reddit. Using a single merchant address forces **unique decimal/wallet-offset hacks** (like the removed `uniqueInvoiceMode: "wallet"`, whose 99 micro-steps collided and could be guessed). Meanwhile, full BTCPay Server requires hosting a heavy Docker VPS stack.
 - **Technical Architecture:**
   - Tiny, self-hostable binary or Cloudflare Worker + Durable Object sidecar.
   - Deterministically derives a **unique HD sub-address (`m/44'/165'/index'`) per invoice** from a dedicated hot/watch seed—**zero amount collisions** and compatible with *every* Nano wallet (including Natrium's 6-decimal truncation).
@@ -224,7 +224,7 @@ flowchart TD
   - Unlimited concurrent invoices at exact clean round amounts (e.g., `0.005 XNO`, never `0.005037 XNO`).
   - Completely eliminates manual pending-block handling for merchant backends.
   - Simple drop-in upgrade for high-traffic `Nano402` APIs and `NanoPlace`.
-- **Synergy With Existing Stack:** Directly solves the acknowledged 99-offset collision limitation in **`Nano402`** and **`NanoPlace`** while remaining far lighter than BTCPay Server.
+- **Synergy With Existing Stack:** Would bring back 6-decimal wallets (unsupported since the 99-offset mode was removed) for **`Nano402`** and **`NanoPlace`** while remaining far lighter than BTCPay Server.
 - **Hardest Challenges & Security Requirements:**
   - Securing hot-sweep keys (prefer separate watch-only invoice derivation when possible, or strict auto-sweep + minimal retained hot balance).
   - Handling underpayments, overpayments, and late payments cleanly with explicit invoice states and refund hooks.
@@ -258,7 +258,7 @@ flowchart TD
 | :--- | :--- | :--- | :--- |
 | **Phase 1 — Dev Speed & Scale** | **5. `npx nano-devnet`** | Removes mainnet testing friction and accelerates every subsequent project | Local RPC + WS simulator, deterministic faucet, explorer UI, CI action |
 | **Phase 2 — Instant Ecosystem Win** | **6. `@nano402/mcp-gateway`** | Rides the active MCP + `x402` AI agent wave using our already-shipped `Nano402` SDK | Drop-in MCP paywall CLI + capped AI agent wallet MCP server |
-| **Phase 3 — Merchant Scaling** | **7. HD-Invoice & Auto-Receive Sidecar** | Eliminates the 99-offset collision cap for `Nano402` & `NanoPlace` and removes pending-block pain | Standalone/Edge HD sub-address daemon + signed webhooks |
+| **Phase 3 — Merchant Scaling** | **7. HD-Invoice & Auto-Receive Sidecar** | Supports 6-decimal wallets in `Nano402` & `NanoPlace` and removes pending-block pain | Standalone/Edge HD sub-address daemon + signed webhooks |
 | **Phase 4 — Universal Wallet UX** | **3. Nano Wallet Connect (NWC)** | Unlocks subscriptions, streaming money, and safe AI budgets directly inside `WebNano` | Open spec, encrypted relay, policy engine inside `WebNano` |
 | **Phase 5 — Creator Social Graph** | **8. Nostr × Nano Bridge ("Nano Zaps")** | Immediate showcase for `WebNano` + `NWC` with zero channel/fee friction | Open NIP draft, verification lib, OBS stream overlay, WebNano hook |
 | **Phase 6 — Self-Sustaining Infra** | **2. `Nano402` GPU PoW & RPC Mesh** | Solves Nano's #1 sustainability problem (`429`s & dead public `work_generate`) using `Nano402` | Open router, GPU worker agent, verify-before-pay instant payouts |

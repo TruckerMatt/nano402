@@ -1,3 +1,4 @@
-# Copy this file to .dev.vars for local Cloudflare Worker development.
+# Copy this file to .dev.vars for local Cloudflare Worker development and fill in a random value:
+#   node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
 # In production, run: wrangler secret put SESSION_SECRET
-SESSION_SECRET="change-me-to-a-long-random-secret"
+SESSION_SECRET=""

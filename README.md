@@ -40,7 +40,7 @@ flowchart LR
 
 - **AI Agent Tools & MCP Servers** — charge per tool call, web scrape, search, PDF parse, OCR, or inference request without onboarding or API keys.
 - **Micro-Metered Developer APIs** — weather, geocoding, DNS/WHOIS, market data, RPC proxies, or dataset exports billed per request.
-- **Content & Media Paywalls** — let readers unlock a single article, report, or download via Nautilus/Nault QR scan instead of a monthly subscription.
+- **Content & Media Paywalls** — let readers unlock a single article, report, or download via a QR scan instead of a monthly subscription.
 - **Anti-Spam / Economic Rate Limiting** — replace CAPTCHAs or let heavy callers bypass `429` limits by paying a fraction of a cent per request.
 - **On-Demand Serverless Compute** — screenshots, PDF rendering, transcoding, sandboxed code runs, or account-free temporary storage.
 - **Gaming, IoT & M2M** — pay-per-credit arcade games, Wi-Fi hotspots, sensor streams, or webhook relays.
@@ -54,15 +54,17 @@ flowchart LR
 - **Mockable Nano RPC Client** (`src/rpc.ts`): `HttpNanoRpcClient` (timeouts, HTTP/JSON error handling, canonical 8-field block sanitization) and `MockNanoRpcClient` (deterministic offline testing).
 - **Hardened Security Model**:
   - **Stateless HMAC-SHA256 challenges** (`src/challenge.ts`): domain-separated from session tokens; zero Durable Object / memory writes on unauthenticated `402` responses (mitigates storage/OOM DoS).
-  - **Anti-front-running & collision resistance**: random unique raw offset (`1..10¹⁵` raw, `<= 10⁻¹⁵` XNO) verified with exact equality (`exactAmount: true`), preventing WebSocket confirmation hijacking and multi-user widget collisions.
+  - **Anti-front-running & collision resistance**: random unique raw offset (`1..10¹⁵` raw, `<= 10⁻¹⁵` XNO) verified with exact equality (`exactAmount: true`), so an amount cannot be guessed or shared by two payers. This is the only mode: the old 6-decimal `"wallet"` mode had 99 possible amounts and let one visitor claim another's payment. Selecting it now throws. **Wallets that round to 6 decimals cannot pay these invoices.**
+  - **Block hashes are recomputed**: account, destination and amount come from the send block and the block before it, both checked against their hashes. A node's own `amount` and `link_as_account` claims are ignored.
+  - **Several RPC nodes must agree**: with more than one URL in `NANO_RPC_URL`, at least 2 nodes must return and confirm the block (see [Trusting RPC nodes](#trusting-rpc-nodes)).
   - **2-step prepaid session top-up**: `POST /api/sessions/topup/intent` mints a signed intent with a unique exact raw amount before any funds are sent; `POST /api/sessions/topup` atomically claims the block and credits the session.
   - **Strict recency checks**: `strictTimestamp` defaults to `true`, rejecting missing, `"0"`, stale, and future `local_timestamp` values. When explicitly disabled (`strictTimestamp: false`), claimed block records are kept permanently (`blockTtlSeconds: null`) to prevent replay after TTL pruning.
   - **Pre-RPC replay protection**: derives block hash from the signed block first (`computeStateBlockHash`) and checks `ledger.isBlockClaimed()` *before* calling Nano RPC.
-  - **Transactional Durable Object ledger** (`src/ledger-do.ts`): atomic `storage.transaction()` writes, single-use challenge/intent markers with clock-skew buffers, and `alarm()` pruning batched at Cloudflare's 128-key `storage.delete()` limit.
+  - **Transactional Durable Object ledger** (`src/ledger-do.ts`): atomic `storage.transaction()` writes, single-use challenge/intent markers with clock-skew buffers, and `alarm()` pruning in pages of 128 keys that continue where the last run stopped.
   - **Signed Bearer sessions** (`src/session.ts`): strict base64url HMAC-SHA256 tokens with required `exp`, future-`iat` rejection, and RFC 9110 case-insensitive `Bearer` parsing.
   - **Upstream outage semantics**: Nano `RPC_ERROR` maps to HTTP `503 Service Unavailable` with `Retry-After: 5` (never `402`).
-- **Browser QR + WebSocket Widget** (`src/widget.ts`, `src/ws-listener.ts`): Zero-dependency `uqr` SVG QR modal rendered safely via `data:image/svg+xml`, copy-address button, Nautilus/Nault deep link, countdown timer, live WebSocket auto-detection (fail-closed `send`-only + destination filter, keepalive ping, exponential backoff reconnect), `Escape` cancel, terminal-error lock, and manual 64-char block hash fallback.
-- **Client / AI-Agent SDK** (`src/client.ts`): `createNano402Fetch` / `Nano402Client` with spend-limit caps (`maxAmountXno` / `maxAmountRaw`), allowed-network filtering, origin-scoped Bearer auth, local `exp` pre-check + 2-step `/intent` before signing (prevents burning XNO on expired tokens), keyed single-flight top-up locks, `Request` header/body cloning, `ReadableStream` guards, and pluggable `NanoPaymentSigner`.
+- **Browser QR + WebSocket Widget** (`src/widget.ts`, `src/ws-listener.ts`): Zero-dependency `uqr` SVG QR modal rendered safely via `data:image/svg+xml`, copy buttons for the address and the raw amount, a `nano:` wallet link, countdown timer, live WebSocket auto-detection (fail-closed `send`-only + destination filter, keepalive ping, exponential backoff reconnect), `Escape` cancel, terminal-error lock, and manual 64-char block hash fallback.
+- **Client / AI-Agent SDK** (`src/client.ts`): `createNano402Fetch` / `Nano402Client` with a spend cap per payment (0.1 XNO unless `maxAmountXno` / `maxAmountRaw` is set), resubmission of the same proof instead of a second payment, renewal of expired session tokens, allowed-network filtering, origin-scoped Bearer auth, local `exp` pre-check + 2-step `/intent` before signing (prevents burning XNO on expired tokens), keyed single-flight top-up locks, `Request` header/body cloning, `ReadableStream` guards, and pluggable `NanoPaymentSigner`.
 
 ---
 
@@ -139,7 +141,7 @@ When authenticated via a prepaid Bearer session token, responses also include:
 git clone https://github.com/TruckerMatt/nano402.git
 cd nano402
 npm install
-cp .dev.vars.example .dev.vars   # set a strong random SESSION_SECRET
+cp .dev.vars.example .dev.vars   # fill in a random SESSION_SECRET (the file says how)
 npm run dev                      # starts local Worker at http://127.0.0.1:8787
 ```
 
@@ -167,6 +169,8 @@ npm run dev                      # starts local Worker at http://127.0.0.1:8787
 | `POST /api/sessions/topup/intent` | Create signed top-up intent with unique exact raw amount |
 | `POST /api/sessions/topup` | Verify confirmed block + intent, credit balance, mint HMAC Bearer token |
 | `GET /api/sessions/balance` | Check session balance using `Authorization: Bearer <token>` |
+| `POST /api/sessions/renew` | Swap a valid or recently expired Bearer token for a fresh one |
+| `GET /api/check-payment` | Tell the holder of a challenge which block paid it. Needs the challenge or intent token in the `X-Nano402-Challenge` header; `401` without it |
 
 ---
 
@@ -174,7 +178,7 @@ npm run dev                      # starts local Worker at http://127.0.0.1:8787
 
 ### 1. Deploy the Cloudflare Worker
 
-1. Update `MERCHANT_NANO_ADDRESS` in `wrangler.toml` with **your own** Nano address.
+1. Update `MERCHANT_NANO_ADDRESS` in `wrangler.toml` with **your own** Nano address. Use a separate address for each service (see [Production Security Notes](#production-security-notes)).
 2. Optionally uncomment `NANO_WS_URL` in `wrangler.toml` for live WebSocket confirmation detection in the browser modal.
 3. Store your signing secret and deploy (`predeploy` automatically rebuilds the widget bundle):
    ```bash
@@ -232,6 +236,7 @@ export default app;
 | `requireConfirmed` | `true` | Require `confirmed === "true"` on the Nano ledger |
 | `requireChallenge` | `true` | Require a valid signed or ledger-issued challenge |
 | `uniqueInvoiceAmount` | `true` | Add unique `1..10¹⁵` raw offset and enforce exact match |
+| `lateProofGraceSeconds` | `3600` | How long after expiry a payment that was made in time may still be handed in (signed challenges only) |
 | `strictTimestamp` | `true` | Reject missing, `"0"`, stale, or future `local_timestamp` values |
 | `maxBlockAgeSeconds` | `600` | Maximum allowed age of a send block's `local_timestamp` |
 | `confirmTimeoutMs` | `3000` | Bounded confirmation polling timeout |
@@ -242,21 +247,34 @@ export default app;
 | `challengeSecret` | `env.CHALLENGE_SECRET` | Optional dedicated secret for stateless challenges |
 | `rpcClient` / `ledger` | from `env` | Dependency-injection overrides for custom stores or tests |
 
+#### When the paid handler fails
+
+If the handler throws or answers with a `5xx`, the same `PAYMENT-SIGNATURE` may be sent again and runs the handler once more, up to 5 times. Only the original challenge on the original route can do this, and two attempts never run at once. A prepaid session gets its debit back instead.
+
+Not covered: a process that dies while the handler runs (the payment stays used) and a streamed response that breaks after it has started. Custom `LedgerClient` stores need the optional `markRedemptionFailed` and `resumeRedemption` methods; without them a failed payment stays used.
+
 ### 3. Express / Node.js Adapter (`nano402-middleware/express`)
 
 ```ts
 import express from "express";
-import { expressNano402 } from "nano402-middleware/express";
+import { expressNano402, expressNano402Sessions } from "nano402-middleware/express";
 
 const app = express();
+const shared = {
+  payTo: "nano_1YOUR_MERCHANT_ADDRESS",
+  rpcUrl: "https://rpc.nano.to,https://rainstorm.city/api",
+  sessionSecret: process.env.SESSION_SECRET!,
+  ledger: myPersistentLedger, // your LedgerClient; see the note below
+};
+
+// Optional prepaid sessions: /topup, /topup/intent, /renew and /balance
+app.use("/api/sessions", expressNano402Sessions(shared));
 
 app.get(
   "/api/report",
   expressNano402({
-    payTo: "nano_1YOUR_MERCHANT_ADDRESS",
+    ...shared,
     priceXno: "0.0005",
-    rpcUrl: "https://rpc.nano.to",
-    sessionSecret: process.env.SESSION_SECRET,
     wsUrl: "wss://rpc.nano.to/ws",
   }),
   (req, res) => {
@@ -265,7 +283,9 @@ app.get(
 );
 ```
 
-> **Production note:** By default, `expressNano402` uses `InMemoryLedgerClient` (single-process only). For multi-instance Node deployments, pass a custom `LedgerClient` backed by Redis/Postgres.
+> **Production note:** Without `ledger`, all Express routes of a process share one in-memory ledger, and a warning is logged. A restart then forgets prepaid balances and which payments were already used, so a recent payment could be redeemed again. Pass a `LedgerClient` backed by a database in production, and always when running several processes.
+>
+> Without `sessionSecret` or `challengeSecret`, challenges are signed with a random secret per process (in-memory ledger) or stored in your own ledger.
 
 ### 4. Browser Widget (Human Wallet Flow)
 
@@ -288,10 +308,15 @@ Drop the script tag onto any page and replace `fetch()` with `window.nano402Fetc
 On HTTP `402`, the widget opens a dark-mode modal with:
 - Exact XNO amount derived directly from raw `accepted.amount`
 - Scannable SVG QR code (`nano:<payTo>?amount=<raw>`)
-- Copy-address button & **Open in Nautilus / Nault** deep link
+- Copy buttons for the address and the exact raw amount, and a link that opens an installed wallet
+- On `nano:beta` and `nano:test`: no QR code or wallet link, only a warning not to send real XNO
 - Live countdown timer to challenge expiry & `Escape` key cancel
 - Auto-submit when a matching `send` block confirms over WebSocket
 - Manual 64-character block hash fallback input
+
+The wallet must send the exact raw amount. Wallets that round to 6 decimals are not supported: their payment arrives, but is refused because the amount is wrong.
+
+If you set `pollUrl`, the widget sends the challenge in the `X-Nano402-Challenge` header. On another origin, allow that header in CORS.
 
 ### 5. Client / AI-Agent SDK (`nano402-middleware/client`)
 
@@ -325,6 +350,16 @@ const res = await paidFetch("https://your-worker.workers.dev/api/paid");
 console.log(await res.json());
 ```
 
+**Paying once.** After the wallet has paid, the client keeps the proof and sends it again when the connection drops or the server answers `5xx`, `429` or "not confirmed yet" (3 more times by default, `maxProofRetries`). If that is not enough, the next `fetch` of the same URL uses the kept proof before it pays again. `client.pendingPayments` lists open payments; save it and pass it back as the `pendingPayments` option to survive a restart.
+
+| Error code | Meaning |
+| --- | --- |
+| `PAYMENT_PENDING` | Paid, but the server could not be reached. Repeat the request to use the same payment. |
+| `PAYMENT_UNKNOWN` | The wallet did not answer clearly. Repeating the request asks it about the same payment. |
+| `PAYMENT_REJECTED` | Paid, but the server refused the proof for good. The proof is in `error.details`. |
+| `SESSION_RENEWAL_FAILED` | An expired session could not be renewed right now. The token is kept and nothing is paid. |
+| `SPEND_LIMIT_EXCEEDED` | The price is above the cap. The default cap is 0.1 XNO per payment; `unsafeNoSpendLimit: true` removes it. |
+
 You can also plug in any custom wallet or signing backend by implementing `NanoPaymentSigner`:
 
 ```ts
@@ -333,6 +368,8 @@ import type { NanoPaymentSigner } from "nano402-middleware/client";
 const mySigner: NanoPaymentSigner = {
   async pay(requirements, resource) {
     // Sign/send requirements.amount raw to requirements.payTo
+    // If it is unclear whether money moved, throw new Nano402Error("PAYMENT_UNKNOWN", ...).
+    // pay() is then called again with the same requirements object and must not pay twice.
     return { hash: "<64-char block hash>" }; // or { block: signedStateBlock }
   },
 };
@@ -362,6 +399,10 @@ curl https://your-worker.workers.dev/api/paid \
 
 *(Pass an existing valid `Authorization: Bearer <token>` on Step 1 & Step 2 to add funds to the same session.)*
 
+**Expired tokens.** A token lasts 24 hours by default (`sessionTtlSeconds`), the balance does not expire. `POST /api/sessions/renew` with the old token returns a new one for up to 30 days after expiry (`renewalGraceSeconds`). The signature is always checked. To block a session for good, call `ledger.revokeSession(sessionId)`: its tokens then neither pay nor renew. After the renewal window the balance is only reachable by a new token that you sign yourself with `signSessionToken`.
+
+**Repeated top-ups.** Sending the same intent and hash again returns the credited session without crediting it twice, so a lost reply can be retried.
+
 ---
 
 ## Environment Variables (`wrangler.toml` / `.dev.vars` / Secrets)
@@ -369,12 +410,25 @@ curl https://your-worker.workers.dev/api/paid \
 | Variable | Required | Description |
 | --- | --- | --- |
 | `MERCHANT_NANO_ADDRESS` | Yes | Checksum-validated Nano address receiving payments |
-| `NANO_RPC_URL` | Yes (live mode) | Nano JSON-RPC endpoint (e.g., `https://rpc.nano.to` or your own node) |
+| `NANO_RPC_URL` | Yes (live mode) | One Nano JSON-RPC endpoint, or several separated by commas |
+| `NANO_RPC_MIN_AGREEMENT` | No | How many nodes must confirm a payment. Default `2` with several URLs, `1` with one |
 | `NANO_RPC_MODE` | No (`"live"`) | Set `"mock"` for offline local testing with the shared mock RPC |
 | `NANO_NETWORK` | No (`"nano:mainnet"`) | CAIP-2 Nano network (`nano:mainnet`, `nano:beta`, `nano:test`) |
 | `NANO_WS_URL` | No | Optional WebSocket endpoint for live browser confirmations |
 | `SESSION_SECRET` | For sessions & stateless challenges | Strong random secret (set via `.dev.vars` locally or `wrangler secret put SESSION_SECRET`) |
 | `CHALLENGE_SECRET` | No | Optional separate secret for stateless x402 challenges |
+
+---
+
+### Trusting RPC nodes
+
+Block hashes prove who sent how much to whom, but not that the network accepted the block. `confirmed` and `local_timestamp` are still the word of the nodes you ask. With one URL you trust that node completely, so use your own. With several URLs:
+
+- at least `NANO_RPC_MIN_AGREEMENT` nodes (default 2) must return and confirm the block, and the oldest timestamp counts;
+- if fewer nodes answer, payments wait with `503` until they are back;
+- list nodes run by different operators, otherwise the agreement proves little.
+
+A payment whose previous block is a legacy (pre-2018, non-state) block is refused with `AMOUNT_UNVERIFIABLE`, because such a block does not prove a balance. Sending one more transaction from that account solves it.
 
 ---
 
@@ -400,7 +454,7 @@ npm run build         # build widget bundle (public/ + src/generated/) and libra
 npm run build:widget  # rebuild browser widget only
 npm run build:lib     # rebuild ESM dist/ bundles and .d.ts declarations only
 npm run typecheck     # strict TypeScript check (src/, scripts/, tests/)
-npm test              # run Vitest suite (61 tests across 11 files)
+npm test              # run Vitest suite (127 tests across 17 files)
 npm run check:worker  # rebuild widget + wrangler deploy --dry-run
 ```
 
@@ -418,7 +472,8 @@ src/
   middleware.ts       Hono x402 v2 middleware
   rpc.ts              HttpNanoRpcClient & MockNanoRpcClient
   session.ts          HMAC-SHA256 Bearer session tokens
-  sessions-routes.ts  2-step prepaid session top-up & balance routes
+  sessions-routes.ts  2-step prepaid session top-up, renewal & balance routes
+  settlement.ts       Payment settlement shared by the Hono and Express adapters
   widget.ts           QR + WebSocket browser payment modal
   ws-listener.ts      Hardened Nano WebSocket confirmation listener
   x402.ts             x402 v2 types, codecs, unit helpers & payment verification
@@ -427,7 +482,7 @@ scripts/
   build-lib.mjs       ESM library builder (esbuild)
   build-widget.mjs    Browser widget builder (public/ + src/generated/)
   test-x402.ts        CLI script to inspect a live 402 challenge
-tests/                11 Vitest suites (61 tests)
+tests/                17 Vitest suites (127 tests)
 ```
 
 ---
@@ -435,7 +490,9 @@ tests/                11 Vitest suites (61 tests)
 ## Production Security Notes
 
 - Always keep `requireChallenge: true`, `requireTopupIntent: true`, `uniqueInvoiceAmount: true`, and `strictTimestamp: true` enabled in production.
-- If multiple endpoints or services share the same `MERCHANT_NANO_ADDRESS`, keep those flags enabled across *all* of them so a payment meant for one endpoint cannot be raced into a lax sibling endpoint.
+- **Use a separate Nano address for each service.** Each service only knows which payments it has used itself. Unique raw amounts stop a payment for one service from fitting an invoice of another, but a service on the same address with `uniqueInvoiceAmount: false` or `requireChallenge: false` would accept it.
+- Nothing here limits the request rate. `/api/check-payment`, `/api/qr` and routes that verify a proof cause work or RPC calls per request; put rate limiting (such as a Cloudflare rate limiting rule) in front of them.
+- The value from the old `.dev.vars.example` is public and refused as a secret.
 - Use a strong random `SESSION_SECRET` (32+ bytes) stored as a Worker secret (`wrangler secret put SESSION_SECRET`).
 
 ## License
