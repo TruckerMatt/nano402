@@ -141,8 +141,7 @@ When authenticated via a prepaid Bearer session token, responses also include:
 git clone https://github.com/TruckerMatt/nano402.git
 cd nano402
 npm install
-cp .dev.vars.example .dev.vars   # fill in a random SESSION_SECRET (the file says how)
-npm run dev                      # starts local Worker at http://127.0.0.1:8787
+npm run dev   # creates .dev.vars with a random SESSION_SECRET, starts http://127.0.0.1:8787
 ```
 
 - Open **`http://127.0.0.1:8787/demo`** to interactively test:
@@ -243,13 +242,14 @@ export default app;
 | `confirmPollIntervalMs` | `250` | Polling interval (floored at `50ms`, capped at `20` polls) |
 | `network` | `"nano:mainnet"` | `"nano:mainnet" \| "nano:beta" \| "nano:test"` |
 | `wsUrl` | `env.NANO_WS_URL` | Optional WebSocket URL advertised in `extra.wsUrl` |
-| `sessionSecret` | `env.SESSION_SECRET` | HMAC-SHA256 secret for Bearer session tokens (and challenges fallback) |
+| `sessionSecret` | `env.SESSION_SECRET` | HMAC-SHA256 secret for Bearer session tokens (and challenges fallback). At least 16 random characters |
+| `audience` | `env.NANO402_AUDIENCE`, else the request's host | Name of this site. Challenges and top-up intents are only accepted by the site that issued them |
 | `challengeSecret` | `env.CHALLENGE_SECRET` | Optional dedicated secret for stateless challenges |
 | `rpcClient` / `ledger` | from `env` | Dependency-injection overrides for custom stores or tests |
 
 #### When the paid handler fails
 
-If the handler throws or answers with a `5xx`, the same `PAYMENT-SIGNATURE` may be sent again and runs the handler once more, up to 5 times. Only the original challenge on the original route can do this, and two attempts never run at once. A prepaid session gets its debit back instead.
+If the handler throws or answers with a `5xx`, the same `PAYMENT-SIGNATURE` may be sent again and runs the handler once more, up to 5 times and up to 7 days after the last failure. Only the original challenge on the original route can do this, and two attempts never run at once. A prepaid session gets its debit back instead.
 
 Not covered: a process that dies while the handler runs (the payment stays used) and a streamed response that breaks after it has started. Custom `LedgerClient` stores need the optional `markRedemptionFailed` and `resumeRedemption` methods; without them a failed payment stays used.
 
@@ -284,6 +284,8 @@ app.get(
 ```
 
 > **Production note:** Without `ledger`, all Express routes of a process share one in-memory ledger, and a warning is logged. A restart then forgets prepaid balances and which payments were already used, so a recent payment could be redeemed again. Pass a `LedgerClient` backed by a database in production, and always when running several processes.
+>
+> Set `audience` to a fixed name for your site. The default is the `Host` header, which the caller chooses unless a proxy in front of the app checks it.
 >
 > Without `sessionSecret` or `challengeSecret`, challenges are signed with a random secret per process (in-memory ledger) or stored in your own ledger.
 
@@ -356,9 +358,15 @@ console.log(await res.json());
 | --- | --- |
 | `PAYMENT_PENDING` | Paid, but the server could not be reached. Repeat the request to use the same payment. |
 | `PAYMENT_UNKNOWN` | The wallet did not answer clearly. Repeating the request asks it about the same payment. |
+| `WALLET_UNREACHABLE` | The wallet refused the connection, so nothing was sent. |
+| `INVOICE_EXPIRED` | The invoice had expired or was about to (15 seconds margin), so it was not paid. |
 | `PAYMENT_REJECTED` | Paid, but the server refused the proof for good. The proof is in `error.details`. |
 | `SESSION_RENEWAL_FAILED` | An expired session could not be renewed right now. The token is kept and nothing is paid. |
 | `SPEND_LIMIT_EXCEEDED` | The price is above the cap. The default cap is 0.1 XNO per payment; `unsafeNoSpendLimit: true` removes it. |
+
+**Expired invoices are never paid.** If the outcome of a payment is still unknown when its invoice expires, the client only asks the signer's optional `lookup()` whether it was made. If it was, the proof is used; if not, every call for that URL ends with `PAYMENT_UNKNOWN`. Check the wallet yourself, then call `client.dropPendingPayment(url, method)` to give the payment up and allow a new one. It returns what was dropped, including any proof. For a top-up, pass the top-up URL. `createRpcWalletSigner` looks at the last 200 entries of `account_history`.
+
+**Redirects.** A request that carries a payment proof follows redirects only within the same origin. On a redirect to another site the call ends with `PAYMENT_PENDING` and the proof is kept. If another site asks for the payment to begin with, nothing is paid. Browsers hide where a redirect leads, so there a redirected proof is never followed.
 
 You can also plug in any custom wallet or signing backend by implementing `NanoPaymentSigner`:
 
@@ -371,6 +379,10 @@ const mySigner: NanoPaymentSigner = {
     // If it is unclear whether money moved, throw new Nano402Error("PAYMENT_UNKNOWN", ...).
     // pay() is then called again with the same requirements object and must not pay twice.
     return { hash: "<64-char block hash>" }; // or { block: signedStateBlock }
+  },
+  // Optional: find the payment made for these requirements, or null. Must not send anything.
+  async lookup(requirements, resource) {
+    return null;
   },
 };
 ```
@@ -403,6 +415,8 @@ curl https://your-worker.workers.dev/api/paid \
 
 **Repeated top-ups.** Sending the same intent and hash again returns the credited session without crediting it twice, so a lost reply can be retried.
 
+**Refunds from your own code.** `ledger.credit(sessionId, amountRaw, operationId?)` returns `{ balanceRaw, duplicate? }`. With an `operationId` the credit is applied once, however often you repeat the call, so a refund whose reply was lost is safe to retry. The id is remembered for 7 days; using it again for another session or amount throws. Without an id every call adds the amount. A custom `LedgerClient` that supports ids should set `idempotentCredit: true`; otherwise failed refunds are not repeated.
+
 ---
 
 ## Environment Variables (`wrangler.toml` / `.dev.vars` / Secrets)
@@ -417,6 +431,7 @@ curl https://your-worker.workers.dev/api/paid \
 | `NANO_WS_URL` | No | Optional WebSocket endpoint for live browser confirmations |
 | `SESSION_SECRET` | For sessions & stateless challenges | Strong random secret (set via `.dev.vars` locally or `wrangler secret put SESSION_SECRET`) |
 | `CHALLENGE_SECRET` | No | Optional separate secret for stateless x402 challenges |
+| `NANO402_AUDIENCE` | No | Fixed name of this site (default: the request's host). Set it if the site is reached under several host names |
 
 ---
 
@@ -424,7 +439,10 @@ curl https://your-worker.workers.dev/api/paid \
 
 Block hashes prove who sent how much to whom, but not that the network accepted the block. `confirmed` and `local_timestamp` are still the word of the nodes you ask. With one URL you trust that node completely, so use your own. With several URLs:
 
-- at least `NANO_RPC_MIN_AGREEMENT` nodes (default 2) must return and confirm the block, and the oldest timestamp counts;
+- at least `NANO_RPC_MIN_AGREEMENT` nodes (default 2) must return and confirm the block. The check ends as soon as that many agree, so a slow node does not hold it up;
+- the timestamp used is the oldest that this many nodes support: with 3 nodes and 2 needed, the second oldest. If only 2 of them answer and their timestamps differ by more than a minute, the payment waits for the third;
+- a single node can neither refuse a good payment nor approve a bad one, as long as enough others answer;
+- `NANO_RPC_MIN_AGREEMENT=1` asks the nodes one after the other and trusts the first that answers;
 - if fewer nodes answer, payments wait with `503` until they are back;
 - list nodes run by different operators, otherwise the agreement proves little.
 
@@ -454,7 +472,7 @@ npm run build         # build widget bundle (public/ + src/generated/) and libra
 npm run build:widget  # rebuild browser widget only
 npm run build:lib     # rebuild ESM dist/ bundles and .d.ts declarations only
 npm run typecheck     # strict TypeScript check (src/, scripts/, tests/)
-npm test              # run Vitest suite (127 tests across 17 files)
+npm test              # run Vitest suite
 npm run check:worker  # rebuild widget + wrangler deploy --dry-run
 ```
 
@@ -481,8 +499,9 @@ src/
 scripts/
   build-lib.mjs       ESM library builder (esbuild)
   build-widget.mjs    Browser widget builder (public/ + src/generated/)
+  init-dev-vars.mjs   Creates .dev.vars with a random secret for local development
   test-x402.ts        CLI script to inspect a live 402 challenge
-tests/                17 Vitest suites (127 tests)
+tests/                Vitest suites
 ```
 
 ---
@@ -492,7 +511,9 @@ tests/                17 Vitest suites (127 tests)
 - Always keep `requireChallenge: true`, `requireTopupIntent: true`, `uniqueInvoiceAmount: true`, and `strictTimestamp: true` enabled in production.
 - **Use a separate Nano address for each service.** Each service only knows which payments it has used itself. Unique raw amounts stop a payment for one service from fitting an invoice of another, but a service on the same address with `uniqueInvoiceAmount: false` or `requireChallenge: false` would accept it.
 - Nothing here limits the request rate. `/api/check-payment`, `/api/qr` and routes that verify a proof cause work or RPC calls per request; put rate limiting (such as a Cloudflare rate limiting rule) in front of them.
-- The value from the old `.dev.vars.example` is public and refused as a secret.
+- **Never share `SESSION_SECRET` or `CHALLENGE_SECRET` between two sites**, least of all with the same Nano address: each has its own ledger, so both could credit the same top-up. `audience` stops that as long as the two sites have different names, but a separate secret is the real protection. Bearer session tokens carry no site name.
+- Example values, and secrets shorter than 16 characters, are refused.
+- **Updating from 0.4.0 or older:** challenges issued before the update are only accepted until they expire, without the later grace hour, because the old release may already have forgotten which blocks it used.
 - Use a strong random `SESSION_SECRET` (32+ bytes) stored as a Worker secret (`wrangler secret put SESSION_SECRET`).
 
 ## License

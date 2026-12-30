@@ -16,7 +16,7 @@ MERCHANT_NANO_ADDRESS = "nano_1b5ggqf3bue5urkm3k6xh9a5iwz6jsqi5d8kd3br5h1gomrmbj
 
 # Configure SESSION_SECRET (also used with domain separation for stateless HMAC challenges)
 # and optional CHALLENGE_SECRET:
-#   Locally: create .dev.vars with SESSION_SECRET="your-strong-random-secret"
+#   Locally: `npm run dev` creates .dev.vars with a random one (see scripts/init-dev-vars.mjs)
 #   Production: run `wrangler secret put SESSION_SECRET`
 
 [[durable_objects.bindings]]
