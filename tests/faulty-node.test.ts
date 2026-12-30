@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { HttpNanoRpcClient, MockNanoRpcClient, type BlockInfoResult } from "../src/rpc";
-import { verifyAndSettleNanoPayment, xnoToRaw } from "../src/x402";
+import { isWellFormedSignedBlock, verifyAndSettleNanoPayment, xnoToRaw } from "../src/x402";
 import { MERCHANT, seedPayment } from "./fixtures";
 
 const PRICE = xnoToRaw("0.0001");
@@ -149,5 +149,35 @@ describe("a node that hangs", () => {
       valid: true,
     });
     expect(performance.now() - start).toBeLessThan(3000);
+  });
+});
+
+describe("a broadcast", () => {
+  it.each<[string, (hash: string) => object]>([
+    ["falsely says that it has the block", () => ({ error: "Old block" })],
+    ["returns the right hash without publishing it", (hash) => ({ hash })],
+  ])("reaches the other nodes when the first one %s", async (_name, reply) => {
+    const t = setup();
+    const reached: string[] = [];
+    const rpc = new HttpNanoRpcClient(URLS.join(","), {
+      fetchImpl: (async (url: string) => {
+        reached.push(url);
+        return Response.json(url === URLS[0] ? reply(t.hash) : { hash: t.hash });
+      }) as unknown as typeof fetch,
+    });
+    await rpc.process(t.block);
+    expect(reached).toEqual(URLS);
+  });
+});
+
+describe("blocks of another type", () => {
+  it("do not count, although the hash does not cover the type", async () => {
+    const t = setup();
+    const legacy = t.claiming(
+      (info) => ({ contents: { ...info.contents, type: "send" } as unknown as BlockInfoResult["contents"] })
+    );
+    expect(await t.verify([legacy, t.honest])).toMatchObject({ valid: false });
+    expect(isWellFormedSignedBlock(t.block)).toBe(true);
+    expect(isWellFormedSignedBlock({ ...t.block, type: "send" })).toBe(false);
   });
 });
