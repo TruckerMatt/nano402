@@ -4,7 +4,7 @@
 
 **Owner:** `TruckerMatt`  
 **Last Updated:** 2026-12-30  
-**Scope:** 8 shipped foundation projects + 3 planned projects (Tier 1 Moonshots & Tier 2 High-Impact Tools)
+**Scope:** 9 shipped foundation projects + 2 planned projects (Tier 1 Moonshots & Tier 2 High-Impact Tools)
 
 ---
 
@@ -20,6 +20,7 @@
 | **nano-merchant-sidecar** (`v0.1.0`) | ✅ Shipped | [TruckerMatt/nano-merchant-sidecar](https://github.com/TruckerMatt/nano-merchant-sidecar) | `npx nano-merchant-sidecar` *(CLI, daemon & hosted checkout)* | Lightweight HD sub-address invoicing, auto-receive, cold-storage sweeping, hosted checkout UI, and HMAC-signed webhooks |
 | **nano-wallet-connect** (`v0.1.0`) | ✅ Shipped | [TruckerMatt/nano-wallet-connect](https://github.com/TruckerMatt/nano-wallet-connect) | `npx nano-nwc` *(spec, encrypted relay, wallet host & SDK)* | Open NWC-for-Nano spec (`nwc-nano://`), E2E encrypted relay (X25519 + HKDF-SHA256 + AES-256-GCM), atomic scoped spending policy engine, wallet host, and client SDK |
 | **nano-zaps** (`v0.1.0`) | ✅ Shipped | [TruckerMatt/nano-zaps](https://github.com/TruckerMatt/nano-zaps) | `npx nano-zaps` *(NIP draft, verifier, OBS overlay & widget)* | Nostr × Nano Bridge: BIP-340 Schnorr `kind:9736`/`9737` zaps, replay-proof verifier, transparent XSS-safe OBS alert overlay, and WebNano creator embed widget |
+| **nano-mesh** (`v0.1.0`) | ✅ Shipped | [TruckerMatt/nano-mesh](https://github.com/TruckerMatt/nano-mesh) | `npx nano-mesh` *(router & worker CLI)* | Self-sustaining `Nano402` decentralized GPU PoW & quorum-checked RPC mesh with verify-before-pay feeless worker payouts |
 
 ---
 
@@ -96,7 +97,7 @@ flowchart TD
 ---
 
 ### 2. Self-Sustaining `Nano402` Decentralized GPU PoW & RPC Mesh
-- **Status:** `[ ] Planned`
+- **Status:** `[x] Shipped` — [TruckerMatt/nano-mesh](https://github.com/TruckerMatt/nano-mesh)
 - **Proposed Repo:** `TruckerMatt/nano-mesh`
 - **The Gap:** Because Nano is feeless, infrastructure operators earn no native transaction fees. Public RPC nodes aggressively rate-limit shared IPs (`429`), public `work_generate` is disabled or paywalled nearly everywhere, and subsidized distributed pools like BoomPoW closed open registrations to prevent exploitation.
 - **Technical Architecture:**
