@@ -441,6 +441,7 @@ Block hashes prove who sent how much to whom, but not that the network accepted 
 
 - at least `NANO_RPC_MIN_AGREEMENT` nodes (default 2) must return and confirm the block. The check ends as soon as that many agree, so a slow node does not hold it up;
 - the timestamp used is the oldest that this many nodes support: with 3 nodes and 2 needed, the second oldest. If only 2 of them answer and their timestamps differ by more than a minute, the payment waits for the third;
+- a signed block is offered to all nodes at once, so a node that only claims to have it does not stop it;
 - a single node can neither refuse a good payment nor approve a bad one, as long as enough others answer;
 - `NANO_RPC_MIN_AGREEMENT=1` asks the nodes one after the other and trusts the first that answers;
 - if fewer nodes answer, payments wait with `503` until they are back;
@@ -511,8 +512,9 @@ tests/                Vitest suites
 - Always keep `requireChallenge: true`, `requireTopupIntent: true`, `uniqueInvoiceAmount: true`, and `strictTimestamp: true` enabled in production.
 - **Use a separate Nano address for each service.** Each service only knows which payments it has used itself. Unique raw amounts stop a payment for one service from fitting an invoice of another, but a service on the same address with `uniqueInvoiceAmount: false` or `requireChallenge: false` would accept it.
 - Nothing here limits the request rate. `/api/check-payment`, `/api/qr` and routes that verify a proof cause work or RPC calls per request; put rate limiting (such as a Cloudflare rate limiting rule) in front of them.
+- **Set a fixed `audience`** (`NANO402_AUDIENCE`), such as `shop.example`, and a different one for each site. The default is the host name of the request, so it depends on how the site is reached.
 - **Never share `SESSION_SECRET` or `CHALLENGE_SECRET` between two sites**, least of all with the same Nano address: each has its own ledger, so both could credit the same top-up. `audience` stops that as long as the two sites have different names, but a separate secret is the real protection. Bearer session tokens carry no site name.
-- Example values, and secrets shorter than 16 characters, are refused.
+- Example values, and secrets shorter than 16 characters, are refused. **If you have to replace such a secret when you update, all session tokens signed with it stop working**, also for renewal. The balances stay in the ledger, but customers cannot reach them. Turn off new top-ups first and let customers use up their balances. For balances that remain, give each owner a new token for the same session ID, made with `signSessionToken` and the new secret. Do that only for an ID you know from your own records or from a token that you checked against the old secret; anyone who could guess the old secret could also forge tokens with it.
 - **Updating from 0.4.0 or older:** challenges issued before the update are only accepted until they expire, without the later grace hour, because the old release may already have forgotten which blocks it used.
 - Use a strong random `SESSION_SECRET` (32+ bytes) stored as a Worker secret (`wrangler secret put SESSION_SECRET`).
 

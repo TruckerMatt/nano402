@@ -148,26 +148,39 @@ describe.each(ledgers)("%s ledger", (_name, newLedger) => {
 });
 
 describe("a refund whose confirmation is lost", () => {
-  const losing = (ledger: LedgerClient, idempotentCredit: boolean): LedgerClient => {
-    let losses = 1;
-    return {
+  const losing = (ledger: LedgerClient, idempotentCredit: boolean, losses = 1) => {
+    const calls: unknown[] = [];
+    const client = {
       ...Object.fromEntries(
         ["balance", "debit"].map((k) => [k, (ledger as never as Record<string, () => void>)[k].bind(ledger)])
       ),
       idempotentCredit,
       credit: async (...args: Parameters<LedgerClient["credit"]>) => {
+        calls.push(args[2]);
         const result = await ledger.credit(...args);
         if (losses-- > 0) throw new Error("reply lost");
         return result;
       },
     } as unknown as LedgerClient;
+    return { client, calls };
   };
+
+  it("is tried three times with one id, or once if the ledger cannot tell", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    for (const [idempotent, attempts] of [[true, 3], [false, 1]] as const) {
+      const { client, calls } = losing(new InMemoryLedgerClient(), idempotent, 99);
+      await releaseFailedPayment(client, { method: "session", sessionId: "s", costRaw: "7" });
+      expect(calls).toHaveLength(attempts);
+      expect(new Set(calls).size).toBe(1);
+    }
+    vi.restoreAllMocks();
+  });
 
   it("is repeated only when the ledger can tell, and never paid twice", async () => {
     vi.spyOn(console, "error").mockImplementation(() => undefined);
     for (const idempotent of [true, false]) {
       const ledger = new InMemoryLedgerClient();
-      await releaseFailedPayment(losing(ledger, idempotent), {
+      await releaseFailedPayment(losing(ledger, idempotent).client, {
         method: "session",
         sessionId: "s",
         costRaw: "7",
