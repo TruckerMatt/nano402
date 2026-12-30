@@ -4,7 +4,7 @@
 
 **Owner:** `TruckerMatt`  
 **Last Updated:** 2026-12-30  
-**Scope:** 7 shipped foundation projects + 4 planned projects (Tier 1 Moonshots & Tier 2 High-Impact Tools)
+**Scope:** 8 shipped foundation projects + 3 planned projects (Tier 1 Moonshots & Tier 2 High-Impact Tools)
 
 ---
 
@@ -19,6 +19,7 @@
 | **@nano402/mcp-gateway** (`v0.1.0`) | ✅ Shipped | [TruckerMatt/nano402-mcp-gateway](https://github.com/TruckerMatt/nano402-mcp-gateway) | `npx @nano402/mcp-gateway` *(CLI & MCP server)* | Drop-in Nano402 paywall proxy for any stdio/HTTP MCP server + policy-capped AI agent spending wallet MCP server |
 | **nano-merchant-sidecar** (`v0.1.0`) | ✅ Shipped | [TruckerMatt/nano-merchant-sidecar](https://github.com/TruckerMatt/nano-merchant-sidecar) | `npx nano-merchant-sidecar` *(CLI, daemon & hosted checkout)* | Lightweight HD sub-address invoicing, auto-receive, cold-storage sweeping, hosted checkout UI, and HMAC-signed webhooks |
 | **nano-wallet-connect** (`v0.1.0`) | ✅ Shipped | [TruckerMatt/nano-wallet-connect](https://github.com/TruckerMatt/nano-wallet-connect) | `npx nano-nwc` *(spec, encrypted relay, wallet host & SDK)* | Open NWC-for-Nano spec (`nwc-nano://`), E2E encrypted relay (X25519 + HKDF-SHA256 + AES-256-GCM), atomic scoped spending policy engine, wallet host, and client SDK |
+| **nano-zaps** (`v0.1.0`) | ✅ Shipped | [TruckerMatt/nano-zaps](https://github.com/TruckerMatt/nano-zaps) | `npx nano-zaps` *(NIP draft, verifier, OBS overlay & widget)* | Nostr × Nano Bridge: BIP-340 Schnorr `kind:9736`/`9737` zaps, replay-proof verifier, transparent XSS-safe OBS alert overlay, and WebNano creator embed widget |
 
 ---
 
@@ -229,7 +230,7 @@ flowchart TD
 ---
 
 ### 8. Nostr × Nano Bridge ("Nano Zaps")
-- **Status:** `[ ] Planned`
+- **Status:** `[x] Shipped` — [TruckerMatt/nano-zaps](https://github.com/TruckerMatt/nano-zaps)
 - **Proposed Repo:** `TruckerMatt/nano-zaps`
 - **The Gap:** Nostr's social and livestreaming economy runs almost entirely on Lightning Zaps (NIP-57), where liquidity, channel management, and routing fees still introduce friction. Nano plugs cleanly into Nostr's value-for-value ethos with **\$0.00 fees** and base-layer sub-second settlement.
 - **Technical Architecture:**
