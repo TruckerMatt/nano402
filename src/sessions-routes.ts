@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import {
+  assertUniqueInvoiceMode,
   generateUniqueInvoiceAmount,
   signChallengeToken,
   verifyChallengeToken,
@@ -10,20 +11,26 @@ import {
   createDurableObjectLedgerClient,
   type LedgerClient,
 } from "./ledger-do";
-import type { Nano402Env } from "./middleware";
+import { createRpcClientFromEnv, type Nano402Env } from "./middleware";
+import type { NanoRpcClient, NanoSignedStateBlock } from "./rpc";
 import {
-  getDefaultMockRpc,
-  HttpNanoRpcClient,
-  type NanoRpcClient,
-  type NanoSignedStateBlock,
-} from "./rpc";
-import { parseBearerToken, signSessionToken, verifySessionToken } from "./session";
+  isPlaceholderSecret,
+  parseBearerToken,
+  PLACEHOLDER_SECRET_ERROR,
+  signSessionToken,
+  verifySessionToken,
+  type VerifySessionTokenResult,
+} from "./session";
+import {
+  DEFAULT_LATE_PROOF_GRACE_SECONDS,
+  redeemedBlockTtlSeconds,
+  verifyProofForChallenge,
+} from "./settlement";
 import {
   isValidNanoAddress,
   normalizeNanoAddress,
   rawToXno,
   resolveCandidateBlockHash,
-  verifyAndSettleNanoPayment,
   xnoToRaw,
   type NanoNetwork,
 } from "./x402";
@@ -31,12 +38,17 @@ import {
 export interface Nano402SessionRoutesConfig {
   minTopupXno?: string;
   sessionTtlSeconds?: number;
+  /**
+   * How long after expiry a session token can still be exchanged for a new one at POST /renew.
+   * The balance itself never expires. Defaults to 30 days; 0 turns renewal of expired tokens off.
+   */
+  renewalGraceSeconds?: number;
   intentTtlSeconds?: number;
   /** Require a signed top-up intent token with unique raw amount (blocks WS front-running). Defaults to true. */
   requireTopupIntent?: boolean;
-  /** Add a unique offset to each top-up intent. Defaults to true. */
+  /** Add a random raw offset to each top-up intent. Defaults to true. UNSAFE when false. */
   uniqueInvoiceAmount?: boolean;
-  /** "raw" adds 1..10^15 raw; "wallet" adds 0.000001..0.000099 XNO (6-decimal safe for Natrium). Defaults to "raw". */
+  /** Only "raw" exists; the guessable "wallet" mode was removed and now throws. */
   uniqueInvoiceMode?: UniqueInvoiceMode;
   /** Reject blocks with missing or zero local_timestamp. Defaults to true. */
   strictTimestamp?: boolean;
@@ -44,6 +56,8 @@ export interface Nano402SessionRoutesConfig {
   confirmTimeoutMs?: number;
   confirmPollIntervalMs?: number;
   maxBlockAgeSeconds?: number;
+  /** How long after the intent expired a top-up paid in time may be handed in. Defaults to 3600. */
+  lateProofGraceSeconds?: number;
   network?: NanoNetwork;
   payTo?: string;
   wsUrl?: string;
@@ -54,15 +68,28 @@ export interface Nano402SessionRoutesConfig {
 }
 
 const TOPUP_RESOURCE = "POST session:topup";
+const MAX_INTENT_BODY_LENGTH = 4096;
+const DEFAULT_RENEWAL_GRACE_SECONDS = 30 * 86_400;
+
+/** Verifies a session token and that its session was not revoked. */
+async function checkSessionToken(
+  token: string,
+  secret: string,
+  ledger: LedgerClient | null,
+  options: { nowSeconds: number; expiredGraceSeconds?: number }
+): Promise<VerifySessionTokenResult> {
+  const verified = await verifySessionToken(token, secret, options);
+  if (verified.valid && (await ledger?.isSessionRevoked?.(verified.payload.sid))) {
+    return { valid: false, error: "Session revoked" };
+  }
+  return verified;
+}
 
 function resolveRpc(
   config: Nano402SessionRoutesConfig,
   env: Nano402Env
 ): NanoRpcClient | null {
-  if (config.rpcClient) return config.rpcClient;
-  if (env.NANO_RPC_MODE === "mock") return getDefaultMockRpc();
-  if (env.NANO_RPC_URL) return new HttpNanoRpcClient(env.NANO_RPC_URL);
-  return null;
+  return config.rpcClient ?? createRpcClientFromEnv(env);
 }
 
 function resolveLedger(
@@ -90,6 +117,15 @@ export function createNano402SessionRoutes(
   const requireTopupIntent = config.requireTopupIntent ?? true;
   const uniqueInvoiceAmount = config.uniqueInvoiceAmount ?? true;
   const uniqueInvoiceMode = config.uniqueInvoiceMode ?? "raw";
+  assertUniqueInvoiceMode(uniqueInvoiceMode);
+  const renewalGraceSeconds = Math.max(
+    0,
+    config.renewalGraceSeconds ?? DEFAULT_RENEWAL_GRACE_SECONDS
+  );
+  const lateProofGraceSeconds = Math.max(
+    0,
+    config.lateProofGraceSeconds ?? DEFAULT_LATE_PROOF_GRACE_SECONDS
+  );
   const strictTimestamp = config.strictTimestamp ?? true;
   const requireConfirmed = config.requireConfirmed ?? true;
   const confirmTimeoutMs = config.confirmTimeoutMs ?? 3000;
@@ -97,6 +133,14 @@ export function createNano402SessionRoutes(
   const maxBlockAgeSeconds = config.maxBlockAgeSeconds ?? 600;
 
   const app = new Hono<{ Bindings: Nano402Env }>();
+
+  app.use("*", async (c, next) => {
+    const env = (c.env ?? {}) as Nano402Env;
+    if (isPlaceholderSecret(config.sessionSecret ?? env.SESSION_SECRET)) {
+      return c.json({ error: PLACEHOLDER_SECRET_ERROR }, 500);
+    }
+    return next();
+  });
 
   app.get("/topup", (c) => {
     const env = (c.env ?? {}) as Nano402Env;
@@ -118,6 +162,8 @@ export function createNano402SessionRoutes(
       minTopupXno,
       minTopupRaw: minTopupRaw.toString(),
       sessionTtlSeconds,
+      renewalGraceSeconds,
+      renewUrl: "renew",
       intentTtlSeconds,
       requireTopupIntent,
       intentUrl: "topup/intent",
@@ -145,6 +191,9 @@ export function createNano402SessionRoutes(
 
     let requestedRaw = minTopupRaw;
     const rawText = await c.req.text();
+    if (rawText.length > MAX_INTENT_BODY_LENGTH) {
+      return c.json({ error: "Request body too large" }, 413);
+    }
     if (rawText.trim().length > 0) {
       let body: { amountXno?: unknown };
       try {
@@ -187,9 +236,12 @@ export function createNano402SessionRoutes(
     let boundSessionId: string | undefined;
     const bearerToken = parseBearerToken(c.req.header("Authorization"));
     if (bearerToken) {
-      const verified = await verifySessionToken(bearerToken, sessionSecret, {
-        nowSeconds,
-      });
+      const verified = await checkSessionToken(
+        bearerToken,
+        sessionSecret,
+        resolveLedger(config, env),
+        { nowSeconds }
+      );
       if (!verified.valid) {
         return c.json(
           { error: verified.error, code: "INVALID_SESSION_TOKEN" },
@@ -317,6 +369,7 @@ export function createNano402SessionRoutes(
           network,
           nowSeconds: requestReceivedAt,
           minAmountRaw: minTopupRaw,
+          graceSeconds: lateProofGraceSeconds,
         }
       );
       if (!verifiedIntent.valid) {
@@ -332,7 +385,7 @@ export function createNano402SessionRoutes(
     let sessionId: string;
     const bearerToken = parseBearerToken(c.req.header("Authorization"));
     if (bearerToken) {
-      const verified = await verifySessionToken(bearerToken, sessionSecret, {
+      const verified = await checkSessionToken(bearerToken, sessionSecret, ledger, {
         nowSeconds: requestReceivedAt,
       });
       if (!verified.valid) {
@@ -363,6 +416,30 @@ export function createNano402SessionRoutes(
       sessionId = `sess_${crypto.randomUUID()}`;
     }
 
+    const topupResponse = async (credited: {
+      sessionId: string;
+      creditedRaw: string;
+      balanceRaw: string;
+      transaction: string;
+      payer?: string;
+    }) => {
+      const issuedAt = getNow();
+      return {
+        sessionId: credited.sessionId,
+        token: await signSessionToken(credited.sessionId, sessionSecret, {
+          ttlSeconds: sessionTtlSeconds,
+          nowSeconds: issuedAt,
+        }),
+        expiresAt: issuedAt + sessionTtlSeconds,
+        creditedRaw: credited.creditedRaw,
+        creditedXno: rawToXno(credited.creditedRaw),
+        balanceRaw: credited.balanceRaw,
+        balanceXno: rawToXno(credited.balanceRaw),
+        transaction: credited.transaction,
+        payer: credited.payer,
+      };
+    };
+
     const proof = {
       block: body.block as NanoSignedStateBlock | undefined,
       hash: hasHash ? String(body.hash).trim() : undefined,
@@ -371,6 +448,28 @@ export function createNano402SessionRoutes(
     // Pre-check block replay before touching Nano RPC.
     const candidateHash = resolveCandidateBlockHash(proof);
     if (candidateHash && (await ledger.isBlockClaimed(candidateHash))) {
+      // The same payment for the same intent was already credited: the first response was lost.
+      // Hand out the session again without crediting anything.
+      const earlier = intent
+        ? await ledger.findTopup?.({ hash: candidateHash, challengeId: intent.cid })
+        : undefined;
+      if (
+        earlier?.found &&
+        earlier.sessionId &&
+        earlier.creditedRaw &&
+        (!intent?.sid || intent.sid === earlier.sessionId) &&
+        !(await ledger.isSessionRevoked?.(earlier.sessionId))
+      ) {
+        return c.json(
+          await topupResponse({
+            sessionId: earlier.sessionId,
+            creditedRaw: earlier.creditedRaw,
+            balanceRaw: earlier.balanceRaw ?? "0",
+            transaction: candidateHash,
+            payer: earlier.payer,
+          })
+        );
+      }
       return c.json(
         { error: "Block already redeemed", code: "BLOCK_REPLAY" },
         409
@@ -385,18 +484,29 @@ export function createNano402SessionRoutes(
       );
     }
 
-    const verification = await verifyAndSettleNanoPayment(rpc, proof, {
-      expectedPayTo: normalizedPayTo,
-      expectedRawAmount: intent ? BigInt(intent.a) : minTopupRaw,
-      exactAmount: intent ? intent.ex : false,
-      requireConfirmed,
-      confirmTimeoutMs,
-      confirmPollIntervalMs,
-      minBlockTimestamp: intent?.iat,
-      maxBlockAgeSeconds,
-      strictTimestamp,
-      nowSeconds: getNow,
-    });
+    const verification = await verifyProofForChallenge(
+      rpc,
+      proof,
+      {
+        expectedPayTo: normalizedPayTo,
+        expectedRawAmount: intent ? BigInt(intent.a) : minTopupRaw,
+        exactAmount: intent ? intent.ex : false,
+        requireConfirmed,
+        confirmTimeoutMs,
+        confirmPollIntervalMs,
+        maxBlockAgeSeconds,
+        strictTimestamp,
+        nowSeconds: getNow,
+      },
+      intent
+        ? {
+            issuedAt: intent.iat,
+            expiresAt: intent.exp,
+            late: requestReceivedAt >= intent.exp,
+            graceSeconds: lateProofGraceSeconds,
+          }
+        : null
+    );
 
     if (!verification.valid || !verification.hash || !verification.amountRaw) {
       if (verification.code === "RPC_ERROR") {
@@ -419,17 +529,19 @@ export function createNano402SessionRoutes(
       );
     }
 
-    // When strictTimestamp is disabled, never expire block records (prevents hourly replay).
-    const blockTtlSeconds = strictTimestamp
-      ? Math.max(maxBlockAgeSeconds + 300, 3600)
-      : null;
+    const blockTtlSeconds = redeemedBlockTtlSeconds({
+      strictTimestamp,
+      maxBlockAgeSeconds,
+      lateProofGraceSeconds,
+      challengeLifetimeSeconds: intent ? intent.exp - intent.iat : 0,
+    });
     const creditRes = await ledger.creditFromBlock({
       hash: verification.hash,
       sessionId,
       amountRaw: verification.amountRaw,
       payer: verification.payer,
       intentId: intent?.cid,
-      intentExpiresAt: intent?.exp,
+      intentExpiresAt: intent ? intent.exp + lateProofGraceSeconds : undefined,
       blockTtlSeconds,
       nowSeconds: requestReceivedAt,
     });
@@ -444,22 +556,71 @@ export function createNano402SessionRoutes(
       );
     }
 
-    const issuedAt = getNow();
-    const token = await signSessionToken(sessionId, sessionSecret, {
-      ttlSeconds: sessionTtlSeconds,
-      nowSeconds: issuedAt,
-    });
+    return c.json(
+      await topupResponse({
+        sessionId,
+        creditedRaw: verification.amountRaw,
+        balanceRaw: creditRes.balanceRaw,
+        transaction: verification.hash,
+        payer: verification.payer,
+      })
+    );
+  });
 
+  // Exchanges a valid or recently expired token for a fresh one of the same session. The
+  // signature is always required, and a revoked session can never be renewed.
+  app.post("/renew", async (c) => {
+    const env = (c.env ?? {}) as Nano402Env;
+    const sessionSecret = config.sessionSecret ?? env.SESSION_SECRET;
+    if (!sessionSecret) {
+      return c.json({ error: "Server misconfigured: missing SESSION_SECRET" }, 500);
+    }
+    const ledger = resolveLedger(config, env);
+    if (!ledger) {
+      return c.json(
+        { error: "Server misconfigured: missing NANO402_LEDGER binding" },
+        500
+      );
+    }
+    if (!ledger.isSessionRevoked) {
+      return c.json(
+        {
+          error: "This server's ledger cannot check revoked sessions, so renewal is off",
+          code: "RENEWAL_UNSUPPORTED",
+        },
+        501
+      );
+    }
+
+    const bearerToken = parseBearerToken(c.req.header("Authorization"));
+    if (!bearerToken) {
+      return c.json(
+        { error: "Missing Bearer token", code: "INVALID_SESSION_TOKEN" },
+        401
+      );
+    }
+    const getNow = config.nowSeconds ?? (() => Math.floor(Date.now() / 1000));
+    const nowSeconds = getNow();
+    const verified = await checkSessionToken(bearerToken, sessionSecret, ledger, {
+      nowSeconds,
+      expiredGraceSeconds: renewalGraceSeconds,
+    });
+    if (!verified.valid) {
+      return c.json({ error: verified.error, code: "INVALID_SESSION_TOKEN" }, 401);
+    }
+
+    const sessionId = verified.payload.sid;
+    const { balanceRaw } = await ledger.balance(sessionId);
+    c.header("Cache-Control", "no-store");
     return c.json({
       sessionId,
-      token,
-      expiresAt: issuedAt + sessionTtlSeconds,
-      creditedRaw: verification.amountRaw,
-      creditedXno: rawToXno(verification.amountRaw),
-      balanceRaw: creditRes.balanceRaw,
-      balanceXno: rawToXno(creditRes.balanceRaw),
-      transaction: verification.hash,
-      payer: verification.payer,
+      token: await signSessionToken(sessionId, sessionSecret, {
+        ttlSeconds: sessionTtlSeconds,
+        nowSeconds,
+      }),
+      expiresAt: nowSeconds + sessionTtlSeconds,
+      balanceRaw,
+      balanceXno: rawToXno(balanceRaw),
     });
   });
 
@@ -490,7 +651,7 @@ export function createNano402SessionRoutes(
     }
 
     const getNow = config.nowSeconds ?? (() => Math.floor(Date.now() / 1000));
-    const verified = await verifySessionToken(bearerToken, sessionSecret, {
+    const verified = await checkSessionToken(bearerToken, sessionSecret, ledger, {
       nowSeconds: getNow(),
     });
 

@@ -14,7 +14,7 @@ import {
   xnoToRaw,
   type PaymentPayload,
 } from "../src/x402";
-import { MERCHANT, makeValidBlock } from "./fixtures";
+import { MERCHANT, seedPayment } from "./fixtures";
 
 const SECRET = "express-session-secret";
 const PRICE_XNO = "0.0001";
@@ -97,10 +97,7 @@ describe("expressNano402 adapter", () => {
     );
 
     // Wrong baseUrl rejected (prevents cross-router challenge collision)
-    const { block, hash } = makeValidBlock();
-    rpc.registerValidBlock(hash, {
-      block,
-      amount: decodedChallenge.value.accepts[0].amount,
+    const { block, hash } = seedPayment(rpc, decodedChallenge.value.accepts[0].amount, {
       local_timestamp: now.toString(),
     });
     const wrongRouter = await invokeMiddleware(
@@ -149,13 +146,7 @@ describe("expressNano402 adapter", () => {
     expect(replay.status).toBe(409);
 
     // RPC_ERROR mapped to 503
-    const { block: b2, hash: h2 } = makeValidBlock({
-      link: "8".repeat(64),
-      signature: "8".repeat(128),
-    });
-    rpc.registerValidBlock(h2, {
-      block: b2,
-      amount: chal2.value.accepts[0].amount,
+    const { block: b2, hash: h2 } = seedPayment(rpc, chal2.value.accepts[0].amount, {
       infoError: "offline",
     });
     const outage = await invokeMiddleware(mw, {
