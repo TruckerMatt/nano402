@@ -4,7 +4,7 @@
 
 **Owner:** `TruckerMatt`  
 **Last Updated:** 2026-12-30  
-**Scope:** 9 shipped foundation projects + 2 planned projects (Tier 1 Moonshots & Tier 2 High-Impact Tools)
+**Scope:** 10 shipped foundation projects + 1 planned project (Tier 1 Moonshots & Tier 2 High-Impact Tools)
 
 ---
 
@@ -21,6 +21,7 @@
 | **nano-wallet-connect** (`v0.1.0`) | ✅ Shipped | [TruckerMatt/nano-wallet-connect](https://github.com/TruckerMatt/nano-wallet-connect) | `npx nano-nwc` *(spec, encrypted relay, wallet host & SDK)* | Open NWC-for-Nano spec (`nwc-nano://`), E2E encrypted relay (X25519 + HKDF-SHA256 + AES-256-GCM), atomic scoped spending policy engine, wallet host, and client SDK |
 | **nano-zaps** (`v0.1.0`) | ✅ Shipped | [TruckerMatt/nano-zaps](https://github.com/TruckerMatt/nano-zaps) | `npx nano-zaps` *(NIP draft, verifier, OBS overlay & widget)* | Nostr × Nano Bridge: BIP-340 Schnorr `kind:9736`/`9737` zaps, replay-proof verifier, transparent XSS-safe OBS alert overlay, and WebNano creator embed widget |
 | **nano-mesh** (`v0.1.0`) | ✅ Shipped | [TruckerMatt/nano-mesh](https://github.com/TruckerMatt/nano-mesh) | `npx nano-mesh` *(router & worker CLI)* | Self-sustaining `Nano402` decentralized GPU PoW & quorum-checked RPC mesh with verify-before-pay feeless worker payouts |
+| **nano-frost** (`v0.1.0`) | ✅ Shipped | [TruckerMatt/nano-frost](https://github.com/TruckerMatt/nano-frost) | `npx nano-frost` *(SDK, CLI & blind relay)* | RFC 9591 FROST $t$-of-$n$ threshold signatures over Ed25519-BLAKE2b-512 with 2-round Pedersen DKG, burn-before-validate nonces, identifiable aborts, and X25519 encrypted ceremony relay |
 
 ---
 
@@ -74,7 +75,7 @@ flowchart TD
 ## Tier 1 — Moonshots ("Pie-in-the-Sky")
 
 ### 1. FROST $t$-of-$n$ Threshold Signatures for Nano
-- **Status:** `[ ] Planned`
+- **Status:** `[x] Shipped` — [TruckerMatt/nano-frost](https://github.com/TruckerMatt/nano-frost)
 - **Proposed Repo:** `TruckerMatt/nano-frost`
 - **The Gap:** Because Nano intentionally omits native smart contracts, developers assume trustless escrow, $2$-of-$3$ multisig, and social recovery are impossible. Existing Nano multisig implementations are limited to brittle **$N$-of-$N$** schemes where losing a single key permanently locks all funds.
 - **Technical Architecture:**
