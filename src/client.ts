@@ -78,7 +78,13 @@ function generateIdempotencyId(): string {
 export const DEFAULT_MAX_AMOUNT_XNO = "0.1";
 const DEFAULT_MAX_PROOF_RETRIES = 3;
 const DEFAULT_MAX_RETRY_DELAY_MS = 10_000;
-const RETRYABLE_402_CODES = new Set(["NOT_CONFIRMED", "RPC_ERROR", "TIMESTAMP_MISSING"]);
+const RETRYABLE_402_CODES = new Set([
+  "NOT_CONFIRMED",
+  "RPC_ERROR",
+  "TIMESTAMP_MISSING",
+  // The server's node refused the block, but once signed and handed out it can still go through.
+  "BROADCAST_FAILED",
+]);
 
 async function readErrorBody(res: Response): Promise<{ error?: string; code?: string }> {
   try {

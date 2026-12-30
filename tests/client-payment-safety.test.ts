@@ -149,6 +149,19 @@ describe("a client never pays twice for one request", () => {
     });
   });
 
+  it("keeps the proof when the server's node claims to have refused the block", async () => {
+    const t = setup({ maxRetryDelayMs: 0, maxProofRetries: 0 });
+    t.state.before = (_path, paid) =>
+      paid
+        ? Response.json({ error: "Bad signature", code: "BROADCAST_FAILED" }, { status: 402 })
+        : undefined;
+    expect((await t.client.fetch(URL_PAID)).status).toBe(402);
+    expect(t.client.pendingPayments).toHaveLength(1);
+    t.state.before = () => undefined;
+    expect((await t.client.fetch(URL_PAID)).status).toBe(200);
+    expect(t.pay).toHaveBeenCalledTimes(1);
+  });
+
   it("reports a refused proof with its hash instead of paying again", async () => {
     const { client, pay, state } = setup();
     state.after = (_path, paid) =>
