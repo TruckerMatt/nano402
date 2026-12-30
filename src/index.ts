@@ -2,6 +2,7 @@ import { Hono, type MiddlewareHandler } from "hono";
 import { cors } from "hono/cors";
 import { renderSVG } from "uqr";
 import { bytesToHex, nanoAddressToPublicKey } from "./blake2b";
+import { verifyChallengeToken, type StatelessChallengePayload } from "./challenge";
 import { renderDemoHtml } from "./demo-html";
 import { WIDGET_JS } from "./generated/widget-bundle";
 import {
@@ -9,7 +10,12 @@ import {
   createDurableObjectLedgerClient,
   listWallMessages,
 } from "./ledger-do";
-import { nano402, type Nano402PaymentContext } from "./middleware";
+import {
+  createRpcClientFromEnv,
+  nano402,
+  type Nano402PaymentContext,
+} from "./middleware";
+import { isPlaceholderSecret, PLACEHOLDER_SECRET_ERROR } from "./session";
 import { SandboxNanoRpcClient } from "./sandbox-rpc";
 import { createNano402SessionRoutes } from "./sessions-routes";
 import {
@@ -17,12 +23,14 @@ import {
   isValidNanoAddress,
   normalizeNanoAddress,
   rawToXno,
+  verifyStateBlockContents,
   type NanoNetwork,
 } from "./x402";
 export { Nano402Ledger } from "./ledger-do";
 
 export type Bindings = {
   NANO_RPC_URL: string;
+  NANO_RPC_MIN_AGREEMENT?: string;
   NANO_RPC_MODE?: string;
   NANO_WS_URL?: string;
   NANO_NETWORK?: NanoNetwork;
@@ -53,6 +61,12 @@ const DEMO_HTML_HEADERS: Record<string, string> = {
     "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' wss://ws.nano.to https:; frame-ancestors 'none'; base-uri 'self'",
 };
 
+/** Carries the challenge or top-up intent token to /api/check-payment, out of URLs and logs. */
+const CHALLENGE_HEADER = "X-Nano402-Challenge";
+const CHECK_PAYMENT_GRACE_SECONDS = 300;
+/** Upper bound on block lookups caused by one /api/check-payment call. */
+const CHECK_PAYMENT_MAX_CANDIDATES = 3;
+
 const RETRIABLE_CHECK_RPC_ERROR_RE =
   /rate.?limit|too many|disabled|not allowed|not supported|unavailable|timeout|timed out|overloaded|connection error|fetcherror/i;
 
@@ -79,6 +93,8 @@ function buildServiceManifest() {
       sessionTopup: "/api/sessions/topup",
       sessionTopupIntent: "/api/sessions/topup/intent",
       sessionBalance: "/api/sessions/balance",
+      sessionRenew: "POST /api/sessions/renew",
+      checkPayment: `/api/check-payment (requires ${CHALLENGE_HEADER})`,
       sandboxPaid: `/api/sandbox/paid (simulated ${DEMO_PRICE_XNO} XNO, nano:test)`,
       sandboxWall: `/api/sandbox/wall (simulated GET list, POST ${DEMO_PRICE_XNO} XNO)`,
       sandboxSessions: "/api/sandbox/sessions/* (simulated nano:test)",
@@ -165,7 +181,12 @@ app.use(
       "X-Nano402-Balance-Raw",
       "Retry-After",
     ],
-    allowHeaders: ["Content-Type", "Authorization", "PAYMENT-SIGNATURE"],
+    allowHeaders: [
+      "Content-Type",
+      "Authorization",
+      "PAYMENT-SIGNATURE",
+      CHALLENGE_HEADER,
+    ],
   })
 );
 
@@ -254,7 +275,7 @@ app.get("/api/qr", (c) => {
 
 app.route(
   "/api/sessions",
-  createNano402SessionRoutes({ uniqueInvoiceMode: "wallet" })
+  createNano402SessionRoutes()
 );
 
 app.get("/api/free", (c) => {
@@ -309,35 +330,65 @@ async function postNanoRpc(
 
 app.get("/api/check-payment", async (c) => {
   c.header("Cache-Control", "no-store");
-  const amount = c.req.query("amount") ?? "";
-  if (!/^\d{1,39}$/.test(amount) || BigInt(amount) <= 0n) {
-    return c.json({ error: "Invalid amount parameter (expected positive raw integer)" }, 400);
-  }
-
-  const nowSec = Math.floor(Date.now() / 1000);
-  const sinceRaw = c.req.query("since");
-  let since = nowSec - 180;
-  if (sinceRaw !== undefined && sinceRaw !== "") {
-    if (!/^\d+$/.test(sinceRaw)) {
-      return c.json({ error: "Invalid since parameter (expected unix seconds)" }, 400);
-    }
-    const parsed = Number(sinceRaw);
-    if (!Number.isFinite(parsed) || parsed < 0) {
-      return c.json({ error: "Invalid since parameter" }, 400);
-    }
-    since = parsed;
-  }
-
   const merchantRaw = c.env.MERCHANT_NANO_ADDRESS;
   if (!isValidNanoAddress(merchantRaw)) {
     return c.json({ error: "Server misconfigured: invalid MERCHANT_NANO_ADDRESS" }, 500);
   }
-  if (!c.env.NANO_RPC_URL || !c.env.NANO402_LEDGER) {
+  const rpc = createRpcClientFromEnv(c.env);
+  if (!rpc || !c.env.NANO_RPC_URL || !c.env.NANO402_LEDGER) {
     return c.json({ error: "Server misconfigured: missing RPC or ledger binding" }, 500);
   }
+  const secrets = [c.env.CHALLENGE_SECRET, c.env.SESSION_SECRET].filter(
+    (s): s is string => typeof s === "string" && s.length > 0
+  );
+  if (secrets.some(isPlaceholderSecret)) {
+    return c.json({ error: PLACEHOLDER_SECRET_ERROR }, 500);
+  }
+
+  // Only whoever holds the signed challenge may learn which block paid it. Amount and start
+  // time come from that challenge, so this cannot be used to look for other people's payments.
+  const token = c.req.header(CHALLENGE_HEADER)?.trim() ?? "";
+  let challenge: StatelessChallengePayload | null = null;
+  for (const secret of secrets) {
+    const verified = await verifyChallengeToken(token, secret, {
+      payTo: merchantRaw,
+      network: c.env.NANO_NETWORK ?? "nano:mainnet",
+      nowSeconds: Math.floor(Date.now() / 1000),
+      graceSeconds: CHECK_PAYMENT_GRACE_SECONDS,
+    });
+    if (verified.valid) {
+      challenge = verified.payload;
+      break;
+    }
+  }
+  if (!challenge || !challenge.ex) {
+    return c.json(
+      {
+        error: `A valid payment challenge is required in the ${CHALLENGE_HEADER} header`,
+        code: "CHALLENGE_REQUIRED",
+      },
+      401
+    );
+  }
+  const amount = challenge.a;
+  const since = challenge.iat;
 
   const merchant = normalizeNanoAddress(merchantRaw);
   const ledger = createDurableObjectLedgerClient(c.env.NANO402_LEDGER, "global");
+  let lookups = 0;
+
+  // A hash is reported only when its block is genuine, unclaimed and not older than the challenge.
+  const isUsable = async (hash: string): Promise<boolean> => {
+    if (await ledger.isBlockClaimed(hash)) return false;
+    if (++lookups > CHECK_PAYMENT_MAX_CANDIDATES) return false;
+    const info = await rpc.blockInfo(hash);
+    if (info.error || !verifyStateBlockContents(hash, info).ok) return false;
+    const ts =
+      typeof info.local_timestamp === "string" && /^\d+$/.test(info.local_timestamp)
+        ? Number(info.local_timestamp)
+        : 0;
+    return ts >= since - 60;
+  };
 
   // Step A: Check receivable (pending) sends matching exact amount and recency.
   const recData = await postNanoRpc(c.env.NANO_RPC_URL, {
@@ -353,18 +404,9 @@ app.get("/api/check-payment", async (c) => {
       const entryAmount = (info as { amount?: unknown }).amount;
       if (typeof entryAmount === "string" && entryAmount === amount) {
         const normalizedHash = hash.toUpperCase();
-        if (await ledger.isBlockClaimed(normalizedHash)) continue;
-        // Verify block timestamp so stale unpocketed receivables cannot poison a bucket.
-        const blockInfo = await postNanoRpc(c.env.NANO_RPC_URL, {
-          action: "block_info",
-          json_block: "true",
-          hash: normalizedHash,
-        });
-        const rawTs = blockInfo?.local_timestamp;
-        const ts =
-          typeof rawTs === "string" && /^\d+$/.test(rawTs) ? Number(rawTs) : 0;
-        if (ts > 0 && ts < since - 60) continue;
-        return c.json({ found: true, hash: normalizedHash });
+        if (await isUsable(normalizedHash)) {
+          return c.json({ found: true, hash: normalizedHash });
+        }
       }
     }
   }
@@ -408,18 +450,15 @@ app.get("/api/check-payment", async (c) => {
         typeof entry.hash === "string" &&
         isValidBlockHash(entry.hash)
       ) {
-        const info = await postNanoRpc(c.env.NANO_RPC_URL, {
-          action: "block_info",
-          json_block: "true",
-          hash: entry.hash.toUpperCase(),
-        });
+        if (++lookups > CHECK_PAYMENT_MAX_CANDIDATES) break;
+        const info = await rpc.blockInfo(entry.hash.toUpperCase());
         const contents = info?.contents as { link?: unknown } | undefined;
         if (contents && typeof contents.link === "string" && isValidBlockHash(contents.link)) {
           candidateHash = contents.link.toUpperCase();
         }
       }
 
-      if (candidateHash && !(await ledger.isBlockClaimed(candidateHash))) {
+      if (candidateHash && (await isUsable(candidateHash))) {
         return c.json({ found: true, hash: candidateHash });
       }
     }
@@ -433,7 +472,6 @@ app.get(
   nano402({
     priceXno: DEMO_PRICE_XNO,
     maxTimeoutSeconds: 120,
-    uniqueInvoiceMode: "wallet",
     description: "Protected Nano402 x402 v2 demo endpoint",
   }),
   (c) => {
@@ -466,7 +504,6 @@ app.post(
   nano402({
     priceXno: DEMO_PRICE_XNO,
     maxTimeoutSeconds: 120,
-    uniqueInvoiceMode: "wallet",
     description: "Post a message to the Nano402 public wall",
   }),
   async (c) => {

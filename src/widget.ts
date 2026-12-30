@@ -29,7 +29,10 @@ export interface WebNanoProvider {
 
 export interface Nano402WidgetOptions {
   wsUrl?: string;
-  /** Optional fallback endpoint returning { found: boolean, hash?: string } for mobile/Natrium resume. */
+  /**
+   * Optional fallback endpoint returning { found: boolean, hash?: string }, for mobile browsers
+   * that miss the live feed. It gets the challenge in the X-Nano402-Challenge header.
+   */
   pollUrl?: string;
   /** Optional WebNano Web/Mobile PWA base URL for exact-raw popup payments when window.nano is absent. */
   webWalletUrl?: string;
@@ -147,6 +150,7 @@ const REJECTED_HASH_CODES = new Set([
   "BLOCK_MISMATCH",
   "INSUFFICIENT_AMOUNT",
   "TIMESTAMP_INVALID",
+  "AMOUNT_UNVERIFIABLE",
 ]);
 
 interface PaidProof {
@@ -231,7 +235,6 @@ export function createNano402BrowserFetch(
         : undefined;
     const rawPollUrl = defaultOpts.pollUrl ?? windowPollUrl;
     const pollUrl = rawPollUrl && isSafePollUrl(rawPollUrl) ? rawPollUrl : undefined;
-    const challengeSince = Math.max(0, expiresAt - accepted.maxTimeoutSeconds);
 
     const windowWebWalletUrl =
       typeof window !== "undefined"
@@ -245,7 +248,9 @@ export function createNano402BrowserFetch(
         : null;
 
     const nanoUri = `nano:${encodeURIComponent(payTo)}?amount=${encodeURIComponent(amountRaw)}`;
-    const qrSvg = renderPaymentQrSvg(nanoUri);
+    // Beta and test challenges carry a real mainnet address: a QR code or wallet link for them
+    // would make people send real money.
+    const isMainnet = accepted.network === "nano:mainnet";
 
     // Only offer WebNano on mainnet (prevents burning mainnet XNO on beta/test challenges).
     const webNano =
@@ -388,13 +393,25 @@ export function createNano402BrowserFetch(
       qrWrap.style.cssText =
         "background:#fff;border-radius:12px;padding:10px;display:inline-block;margin:0 auto 12px";
 
-      const qrImg = document.createElement("img");
-      qrImg.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(qrSvg)}`;
-      qrImg.alt = "Nano payment QR code";
-      qrImg.width = 180;
-      qrImg.height = 180;
-      qrImg.style.cssText = "display:block;width:180px;height:180px";
-      qrWrap.appendChild(qrImg);
+      if (isMainnet) {
+        const qrImg = document.createElement("img");
+        qrImg.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(renderPaymentQrSvg(nanoUri))}`;
+        qrImg.alt = "Nano payment QR code";
+        qrImg.width = 180;
+        qrImg.height = 180;
+        qrImg.style.cssText = "display:block;width:180px;height:180px";
+        qrWrap.appendChild(qrImg);
+      } else {
+        const warning = document.createElement("p");
+        warning.style.cssText = "margin:0;font-size:13px;font-weight:700;color:#b91c1c";
+        warning.textContent = `Test network (${accepted.network}). Do not send real XNO.`;
+        qrWrap.appendChild(warning);
+      }
+
+      const rawEl = document.createElement("p");
+      rawEl.style.cssText =
+        "margin:0 0 8px;font-size:11px;font-family:ui-monospace,monospace;color:#94a3b8;word-break:break-all";
+      rawEl.textContent = `Exact amount: ${amountRaw} raw`;
 
       const addrEl = document.createElement("p");
       addrEl.style.cssText =
@@ -405,21 +422,24 @@ export function createNano402BrowserFetch(
       actionsRow.style.cssText =
         "display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-bottom:12px";
 
-      const copyBtn = document.createElement("button");
-      copyBtn.type = "button";
-      copyBtn.style.cssText =
-        "padding:8px 12px;border-radius:8px;border:1px solid #334155;background:#1e293b;color:#f1f5f9;font-size:12px;cursor:pointer";
-      copyBtn.textContent = "Copy Address";
-      copyBtn.onclick = async () => {
-        try {
-          await navigator.clipboard.writeText(payTo);
-          copyBtn.textContent = "Copied!";
-          setTimeout(() => {
-            copyBtn.textContent = "Copy Address";
-          }, 1500);
-        } catch {
-          copyBtn.textContent = "Copy failed";
-        }
+      const makeCopyButton = (label: string, value: string): HTMLButtonElement => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.style.cssText =
+          "padding:8px 12px;border-radius:8px;border:1px solid #334155;background:#1e293b;color:#f1f5f9;font-size:12px;cursor:pointer";
+        btn.textContent = label;
+        btn.onclick = async () => {
+          try {
+            await navigator.clipboard.writeText(value);
+            btn.textContent = "Copied!";
+            setTimeout(() => {
+              btn.textContent = label;
+            }, 1500);
+          } catch {
+            btn.textContent = "Copy failed";
+          }
+        };
+        return btn;
       };
 
       const walletLink = document.createElement("a");
@@ -428,8 +448,11 @@ export function createNano402BrowserFetch(
         "display:inline-block;padding:8px 14px;background:#209ce9;color:#fff;border-radius:8px;text-decoration:none;font-size:12px;font-weight:600";
       walletLink.textContent = "Open in Nano Wallet";
 
-      actionsRow.appendChild(copyBtn);
-      actionsRow.appendChild(walletLink);
+      if (isMainnet) {
+        actionsRow.appendChild(makeCopyButton("Copy Address", payTo));
+        actionsRow.appendChild(makeCopyButton("Copy Raw Amount", amountRaw));
+        actionsRow.appendChild(walletLink);
+      }
 
       const idleStatusText = () =>
         terminalError
@@ -491,6 +514,7 @@ export function createNano402BrowserFetch(
       if (webWalletBtn) elements.push(webWalletBtn);
       elements.push(
         qrWrap,
+        rawEl,
         addrEl,
         actionsRow,
         statusEl,
@@ -521,6 +545,7 @@ export function createNano402BrowserFetch(
       const checkPaymentPoll = async () => {
         if (
           !pollUrl ||
+          !challengeId ||
           polling ||
           settled ||
           terminalError ||
@@ -532,9 +557,10 @@ export function createNano402BrowserFetch(
         }
         polling = true;
         try {
-          const sep = pollUrl.includes("?") ? "&" : "?";
-          const checkUrl = `${pollUrl}${sep}amount=${encodeURIComponent(amountRaw)}&since=${encodeURIComponent(String(challengeSince))}`;
-          const res = await baseFetch(checkUrl, { method: "GET" });
+          const res = await baseFetch(pollUrl, {
+            method: "GET",
+            headers: { "X-Nano402-Challenge": challengeId },
+          });
           if (!res.ok) return;
           const data = (await res.json()) as { found?: unknown; hash?: unknown };
           if (
@@ -757,7 +783,7 @@ export function createNano402BrowserFetch(
           onWebWalletMessage = (evt: MessageEvent) => {
             if (settled || terminalError) return;
             if (evt.origin !== webWalletTarget.origin) return;
-            if (webWalletPopup && evt.source !== webWalletPopup) {
+            if (!webWalletPopup || evt.source !== webWalletPopup) {
               return;
             }
             const data = evt.data as

@@ -1,3 +1,5 @@
+import { SANDBOX_ACCOUNT, SANDBOX_OPEN_BLOCK_HASH } from "./sandbox-rpc";
+
 export interface DemoHtmlOptions {
   merchantAddress?: string;
   merchantPubKeyHex?: string;
@@ -8,8 +10,6 @@ export interface DemoHtmlOptions {
 
 const DEFAULT_MERCHANT =
   "nano_1b5ggqf3bue5urkm3k6xh9a5iwz6jsqi5d8kd3br5h1gomrmbjofn4a7e11d";
-const DEFAULT_SANDBOX_ACCOUNT =
-  "nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3";
 
 const WEBNANO_RELEASE_URL =
   "https://github.com/TruckerMatt/webnano/releases/tag/v0.1.1";
@@ -47,7 +47,8 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
   const config = {
     merchantAddress,
     merchantPubKeyHex: opts.merchantPubKeyHex || "",
-    sandboxAccount: DEFAULT_SANDBOX_ACCOUNT,
+    sandboxAccount: SANDBOX_ACCOUNT,
+    sandboxPrevious: SANDBOX_OPEN_BLOCK_HASH,
     network: opts.network || "nano:mainnet",
     priceXno,
     wsUrl: opts.wsUrl || "",
@@ -462,7 +463,7 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
         <span>Merchant Address:</span>
         <span class="addr" id="merchant-addr">${escapeHtml(merchantAddress)}</span>
         <button id="btn-copy-merchant" class="secondary small" type="button">Copy</button>
-        <span style="margin-left:auto">Base price: <strong>${escapeHtml(priceXno)} XNO</strong> <span style="color:#64748b">(+0.000001–0.000099 unique offset)</span></span>
+        <span style="margin-left:auto">Base price: <strong>${escapeHtml(priceXno)} XNO</strong> <span style="color:#64748b">(+ a unique offset of at most 10^15 raw)</span></span>
       </div>
 
       <div>
@@ -597,7 +598,7 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
         <details id="manual-topup-details">
           <summary>Manual QR / Hash Top-Up (Without WebNano)</summary>
           <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px">
-            <p class="desc">Create a top-up intent with a unique exact raw amount, send it from any Nano wallet (Nautilus, Nault, Natrium), then paste the confirmed block hash.</p>
+            <p class="desc">Create a top-up intent with a unique exact raw amount, scan the QR code or paste the raw amount into a wallet that sends exact raw amounts, then paste the confirmed block hash. Wallets that round to 6 decimals cannot pay it.</p>
             <div class="row">
               <button id="btn-topup-info" class="secondary small" type="button">Get Top-Up Info</button>
               <button id="btn-intent" class="small" type="button">Create Top-Up Intent</button>
@@ -607,7 +608,7 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
               <div class="row" style="margin-top:10px">
                 <a id="intent-wallet-link" class="btn-link small" href="#">Open in Nano Wallet</a>
                 <button id="btn-intent-webwallet" class="green small" type="button">Pay with WebNano Web</button>
-                <button id="btn-intent-copy-amt" class="secondary small" type="button">Copy Exact Amount</button>
+                <button id="btn-intent-copy-amt" class="secondary small" type="button">Copy Raw Amount</button>
               </div>
               <div id="intent-qr-meta" style="font-size:11.5px;color:#cbd5e1;margin-top:6px;word-break:break-all"></div>
               <div id="intent-poll-status" style="font-size:11.5px;color:#38bdf8;margin-top:4px"></div>
@@ -692,6 +693,7 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
             intent: "/api/sandbox/sessions/topup/intent",
             topup: "/api/sandbox/sessions/topup",
             balance: "/api/sandbox/sessions/balance",
+            renew: "/api/sandbox/sessions/renew",
             network: "nano:test",
           };
         }
@@ -702,8 +704,35 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
           intent: "/api/sessions/topup/intent",
           topup: "/api/sessions/topup",
           balance: "/api/sessions/balance",
+          renew: "/api/sessions/renew",
           network: cfg.network || "nano:mainnet",
         };
+      }
+
+      // Returns a usable token. An expired one is renewed, never dropped, because its balance
+      // still belongs to the user. Only a token the server refuses to renew is removed.
+      async function getFreshToken() {
+        const tok = getToken();
+        if (!tok) return "";
+        let exp = 0;
+        try {
+          exp = Number(JSON.parse(atob(tok.split(".")[0].replace(/-/g, "+").replace(/_/g, "/"))).exp) || 0;
+        } catch {}
+        if (exp - 5 > Date.now() / 1000) return tok;
+        const res = await inspectedFetch(endpoints().renew, {
+          method: "POST",
+          headers: { Authorization: "Bearer " + tok },
+        });
+        if (res.status === 401) {
+          setToken("");
+          return "";
+        }
+        const data = await res.json();
+        if (!res.ok || !data.token) {
+          throw new Error(data.error || "Could not renew the session (HTTP " + res.status + ")");
+        }
+        setToken(data.token);
+        return data.token;
       }
 
       function xnoToRaw(xno) {
@@ -929,7 +958,7 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
         return {
           type: "state",
           account: cfg.sandboxAccount,
-          previous: randomHex(32),
+          previous: cfg.sandboxPrevious,
           representative: cfg.sandboxAccount,
           balance: nextBalance.toString(),
           link: cfg.merchantPubKeyHex,
@@ -1108,13 +1137,13 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
       }
 
       async function refreshBalanceDisplay(logErrors) {
-        const token = getToken();
-        if (!token) {
-          updateBalanceUi("0");
-          $("sess-status").textContent = "No active session in " + state.mode + " mode.";
-          return;
-        }
         try {
+          const token = await getFreshToken();
+          if (!token) {
+            updateBalanceUi("0");
+            $("sess-status").textContent = "No active session in " + state.mode + " mode.";
+            return;
+          }
           const ep = endpoints();
           const res = await inspectedFetch(ep.balance, {
             headers: { Authorization: "Bearer " + token },
@@ -1349,11 +1378,11 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
         const ep = endpoints();
         const amountXno = $("topup-amount").value.trim() || "0.0005";
         const out = $("sess-output");
-        let tok = getToken();
         let headers = { "Content-Type": "application/json" };
-        if (tok) headers.Authorization = "Bearer " + tok;
 
         try {
+          let tok = await getFreshToken();
+          if (tok) headers.Authorization = "Bearer " + tok;
           let intentRes = await inspectedFetch(ep.intent, {
             method: "POST",
             headers,
@@ -1442,9 +1471,7 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
       let intentPolling = false;
       let topupSubmitting = false;
       let intentExpiresAt = 0;
-      let intentCreatedAt = 0;
       let intentPayTo = "";
-      let intentAmountXno = "";
       let sentTopupProof = null;
       let rejectedTopupHashes = new Set();
       let intentPopup = null;
@@ -1480,9 +1507,7 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
         document.removeEventListener("visibilitychange", onIntentVisibilityChange);
         intentPolling = false;
         intentExpiresAt = 0;
-        intentCreatedAt = 0;
         intentPayTo = "";
-        intentAmountXno = "";
         sentTopupProof = null;
         rejectedTopupHashes = new Set();
         const ps = $("intent-poll-status");
@@ -1511,8 +1536,6 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
 
         const ep = endpoints();
         const headers = { "Content-Type": "application/json" };
-        const tok = getToken();
-        if (tok) headers.Authorization = "Bearer " + tok;
         const payload = {
           hash,
           intentToken: state.intentToken,
@@ -1520,6 +1543,8 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
         };
 
         try {
+          const tok = await getFreshToken();
+          if (tok) headers.Authorization = "Bearer " + tok;
           const res = await inspectedFetch(ep.topup, {
             method: "POST",
             headers,
@@ -1577,12 +1602,10 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
         }
         intentPolling = true;
         try {
-          const url =
-            "/api/check-payment?amount=" +
-            encodeURIComponent(state.intentAmountRaw) +
-            "&since=" +
-            encodeURIComponent(String(intentCreatedAt || nowSec - 180));
-          const res = await fetch(url, { method: "GET" });
+          const res = await fetch("/api/check-payment", {
+            method: "GET",
+            headers: { "X-Nano402-Challenge": state.intentToken },
+          });
           if (!res.ok) return;
           const data = await res.json();
           if (
@@ -1609,9 +1632,7 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
       function startIntentAutoDetect(data) {
         stopIntentAutoDetect();
         intentExpiresAt = Number(data.expiresAt) || Math.floor(Date.now() / 1000) + 300;
-        intentCreatedAt = Math.floor(Date.now() / 1000);
         intentPayTo = data.payTo || "";
-        intentAmountXno = data.amountXno || "";
         const ps = $("intent-poll-status");
         if (ps) ps.textContent = "Listening for your top-up payment (auto-detects on return)...";
         intentPollTimer = setInterval(() => {
@@ -1633,17 +1654,17 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
           walletLink.classList.add("hidden");
         }
         meta.textContent =
-          "Send EXACTLY " + data.amountXno + " XNO (" + data.amountRaw + " raw) to " + data.payTo;
+          "Send EXACTLY " + data.amountRaw + " raw (" + data.amountXno + " XNO) to " + data.payTo;
         wrap.classList.remove("hidden");
         startIntentAutoDetect(data);
       }
 
       $("btn-intent-copy-amt").onclick = async () => {
-        if (!intentAmountXno) return;
+        if (!state.intentAmountRaw) return;
         try {
-          await navigator.clipboard.writeText(intentAmountXno);
+          await navigator.clipboard.writeText(state.intentAmountRaw);
           $("btn-intent-copy-amt").textContent = "Copied!";
-          setTimeout(() => ($("btn-intent-copy-amt").textContent = "Copy Exact Amount"), 1500);
+          setTimeout(() => ($("btn-intent-copy-amt").textContent = "Copy Raw Amount"), 1500);
         } catch {
           $("btn-intent-copy-amt").textContent = "Failed";
         }
@@ -1673,7 +1694,7 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
         intentMsgHandler = (evt) => {
           if (!state.intentToken) return;
           if (evt.origin !== webWalletOrigin) return;
-          if (intentPopup && evt.source !== intentPopup) return;
+          if (!intentPopup || evt.source !== intentPopup) return;
           const d = evt.data;
           if (!d || d.type !== "webnano-pay-result" || d.reqId !== intentReqId) return;
 
@@ -1738,7 +1759,7 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
         const ep = endpoints();
         const amountXno = $("topup-amount").value.trim() || "0.0005";
         const headers = { "Content-Type": "application/json" };
-        let tok = getToken();
+        let tok = await getFreshToken();
         if (tok) headers.Authorization = "Bearer " + tok;
         let res = await inspectedFetch(ep.intent, {
           method: "POST",
@@ -1769,7 +1790,7 @@ export function renderDemoHtml(opts: DemoHtmlOptions = {}): string {
       };
 
       async function runMeteredCall() {
-        const tok = getToken();
+        const tok = await getFreshToken();
         if (!tok) {
           setOutput($("sess-output"), "No active session", "Top up a session first.");
           return null;
