@@ -12,6 +12,7 @@ import {
   encodePaymentResponse,
   isValidBlockHash,
   isValidNanoAddress,
+  nanoAddressToKeyHex,
   normalizeNanoAddress,
   rawToXno,
   resolveCandidateBlockHash,
@@ -361,7 +362,7 @@ describe("verifyAndSettleNanoPayment", () => {
 
   it("rejects malformed block fields, wrong subtype, destination mismatch, and insufficient amount", async () => {
     const rpc = new MockNanoRpcClient();
-    const { block, hash } = makeValidBlock();
+    const { block } = makeValidBlock();
 
     const badSig = await verifyAndSettleNanoPayment(
       rpc,
@@ -371,10 +372,18 @@ describe("verifyAndSettleNanoPayment", () => {
     expect(badSig.valid).toBe(false);
     expect(badSig.code).toBe("INVALID_PROOF");
 
+    // A receive that the node calls a send: the balance went up, whatever the node says.
+    const before = makeValidBlock();
+    rpc.registerValidBlock(before.hash, { block: before.block, amount: "0" });
+    const { block: receive, hash } = makeValidBlock({
+      previous: before.hash,
+      balance: (BigInt(before.block.balance) + PRICE_RAW).toString(),
+      link: nanoAddressToKeyHex(MERCHANT)!,
+    });
     rpc.registerValidBlock(hash, {
-      block,
+      block: receive,
       amount: PRICE_RAW.toString(),
-      subtype: "receive",
+      subtype: "send",
     });
     expect(
       (
