@@ -4,9 +4,11 @@ import { watchAccountConfirmations } from "./ws-listener";
 import {
   decodePaymentRequired,
   encodeBase64Json,
+  fetchWithPaymentProof,
   isValidBlockHash,
   isValidNanoAddress,
   normalizeNanoAddress,
+  paymentSubmitUrl,
   rawToXno,
   type PaymentPayload,
 } from "./x402";
@@ -178,6 +180,12 @@ export function createNano402BrowserFetch(
 
     const res = await baseFetch(firstInput, init);
     if (res.status !== 402) return res;
+    // Throws when the request ended up on another site, before anything is paid.
+    const submitUrl = paymentSubmitUrl(
+      input,
+      init?.method ?? (input instanceof Request ? input.method : "GET"),
+      res
+    );
 
     const header = res.headers.get("PAYMENT-REQUIRED");
     if (!header) {
@@ -272,10 +280,13 @@ export function createNano402BrowserFetch(
       const retryHeaders = buildMergedHeaders(retryInput, init, {
         "PAYMENT-SIGNATURE": encodeBase64Json(payload),
       });
-      const nextRetryInput = (
-        retryInput instanceof Request ? retryInput.clone() : retryInput
-      ) as RequestInfo | URL;
-      return baseFetch(nextRetryInput, {
+      const target =
+        submitUrl === undefined
+          ? retryInput
+          : retryInput instanceof Request
+            ? new Request(submitUrl, retryInput.clone() as unknown as RequestInit)
+            : submitUrl;
+      return fetchWithPaymentProof(baseFetch, target, {
         ...init,
         headers: retryHeaders,
       });

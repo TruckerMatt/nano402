@@ -88,6 +88,7 @@ describe("Nano402 Client / AI-Agent SDK", () => {
       signer,
       fetchImpl: serverFetch,
       maxAmountXno: "0.001",
+      nowSeconds: getNow,
       onPaymentSettled: (receipt) => receipts.push(receipt),
     });
 
