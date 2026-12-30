@@ -4,7 +4,7 @@
 
 **Owner:** `TruckerMatt`  
 **Last Updated:** 2026-12-30  
-**Scope:** 4 shipped foundation projects + 7 planned projects (Tier 1 Moonshots & Tier 2 High-Impact Tools)
+**Scope:** 5 shipped foundation projects + 6 planned projects (Tier 1 Moonshots & Tier 2 High-Impact Tools)
 
 ---
 
@@ -16,6 +16,7 @@
 | **WebNano** (`v0.1.1`) | ✅ Shipped | [TruckerMatt/webnano](https://github.com/TruckerMatt/webnano) | [webnano-wallet.betatestermatt.workers.dev](https://webnano-wallet.betatestermatt.workers.dev) · [v0.1.1 Releases (APK / Chrome / Firefox)](https://github.com/TruckerMatt/webnano/releases/tag/v0.1.1) | Alby-style spending wallet (`window.nano` extension, Web/Mobile PWA with client-side PoW, Capacitor Android APK with `nano:` deep links) |
 | **NanoPlace** (`v0.1.0`) | ✅ Shipped | [TruckerMatt/nano-place](https://github.com/TruckerMatt/nano-place) | [nano-place.betatestermatt.workers.dev](https://nano-place.betatestermatt.workers.dev) | Flagship `1000 × 1000` (1M-pixel) feeless collaborative canvas demonstrating Nano402, batch stamping (≤25 px/TX), prepaid sessions, and Hibernatable WebSockets |
 | **nano-devnet** (`v0.1.0`) | ✅ Shipped | [TruckerMatt/nano-devnet](https://github.com/TruckerMatt/nano-devnet) | `npx nano-devnet` *(local CLI & test lib)* | Anvil/Hardhat-style local Nano block-lattice simulator with real Ed25519/BLAKE2b verification, PoW, JSON-RPC, WebSockets, chaos testing, and built-in Explorer UI |
+| **@nano402/mcp-gateway** (`v0.1.0`) | ✅ Shipped | [TruckerMatt/nano402-mcp-gateway](https://github.com/TruckerMatt/nano402-mcp-gateway) | `npx @nano402/mcp-gateway` *(CLI & MCP server)* | Drop-in Nano402 paywall proxy for any stdio/HTTP MCP server + policy-capped AI agent spending wallet MCP server |
 
 ---
 
@@ -183,7 +184,7 @@ flowchart TD
 ---
 
 ### 6. `@nano402/mcp-gateway` & AI Agent Wallet
-- **Status:** `[ ] Planned`
+- **Status:** `[x] Shipped` — [TruckerMatt/nano402-mcp-gateway](https://github.com/TruckerMatt/nano402-mcp-gateway)
 - **Proposed Repo:** `TruckerMatt/nano402-mcp-gateway`
 - **The Gap:** The AI agent economy is rapidly adopting **MCP (Model Context Protocol)** + **`x402`**, but nearly all tooling targets USDC on L2 chains that still require gas, wallets, and onboarding friction. There is no drop-in feeless Nano paywall proxy for MCP servers or safe pocket-change wallet MCP server for autonomous agents.
 - **Technical Architecture:**
