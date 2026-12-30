@@ -30,7 +30,8 @@ const START = 1700000000;
 /** A wallet node that sends for real but loses its first replies. */
 function flakyWallet(rpc: MockNanoRpcClient, getNow: () => number) {
   const sent = new Map<string, { hash: string; amount: string }>();
-  const state = { mode: "lose-reply" as "ok" | "lose-reply" | "swallow" | "refuse-connection" };
+  type Mode = "ok" | "lose-reply" | "swallow" | "refuse-connection";
+  const state = { mode: "lose-reply" as Mode | { status: number; error: string } };
   const failure = (code?: string) =>
     Object.assign(new TypeError("fetch failed"), { cause: { code: code ?? "ECONNRESET" } });
   const signer = createRpcWalletSigner({
@@ -41,6 +42,9 @@ function flakyWallet(rpc: MockNanoRpcClient, getNow: () => number) {
       const body = JSON.parse(String(init?.body)) as { action: string; id: string; amount: string };
       if (state.mode === "refuse-connection") throw failure("ECONNREFUSED");
       if (state.mode === "swallow") throw failure();
+      if (typeof state.mode === "object") {
+        return Response.json({ error: state.mode.error }, { status: state.mode.status });
+      }
       if (body.action === "account_history") {
         return Response.json({
           history: [...sent.values()].map((s) => ({ type: "send", account: MERCHANT, ...s })),
@@ -136,6 +140,43 @@ describe.each(["a paid request", "a session top-up"] as const)(
       expect(t.wallet.sent.size).toBe(1);
     });
 
+    it.each([
+      ["too many requests", 429, "Too many requests"],
+      ["a locked wallet", 200, "Wallet is locked"],
+    ])("is not forgotten because of %s", async (_name, status, error) => {
+      const t = setup();
+      await expect(call(t.client)).rejects.toMatchObject({ code: "PAYMENT_UNKNOWN" });
+      t.wallet.state.mode = { status, error };
+      for (let i = 0; i < 2; i++) {
+        await expect(call(t.client)).rejects.toMatchObject({
+          code: "PAYMENT_UNKNOWN",
+          message: expect.stringContaining(error),
+        });
+      }
+      t.wallet.state.mode = "ok";
+      expect(await call(t.client)).toBe(200);
+      expect(t.wallet.sent.size).toBe(1);
+    });
+
+    it("can be given up while the wallet keeps answering with an error", async () => {
+      const t = setup();
+      t.wallet.state.mode = "swallow";
+      await expect(call(t.client)).rejects.toMatchObject({ code: "PAYMENT_UNKNOWN" });
+      const locked = { status: 200, error: "Wallet is locked" };
+      t.wallet.state.mode = locked;
+      await expect(call(t.client)).rejects.toMatchObject({ code: "PAYMENT_UNKNOWN" });
+      const method = kind === "a paid request" ? "GET" : "POST";
+      expect(t.client.dropPendingPayment(urls[kind], method)).toHaveLength(1);
+      // A first attempt that gets a clear refusal leaves nothing open.
+      await expect(call(t.client)).rejects.toMatchObject({
+        code: expect.not.stringMatching("PAYMENT_UNKNOWN"),
+      });
+      expect(t.client.pendingPayments).toHaveLength(0);
+      t.wallet.state.mode = "ok";
+      expect(await call(t.client)).toBe(200);
+      expect(t.wallet.sent.size).toBe(1);
+    });
+
     it("starts over when the first connection was refused", async () => {
       const t = setup();
       t.wallet.state.mode = "refuse-connection";
@@ -201,6 +242,16 @@ describe("a new invoice", () => {
 });
 
 describe("a client whose clock is a minute slow", () => {
+  it("does not pay after the time that the invoice allows", async () => {
+    // Issued for 120 s and received by a clock 60 s behind: expiresAt looks 180 s away.
+    const t = setup({}, 60);
+    t.wallet.state.mode = "swallow";
+    await expect(t.client.fetch(PAID)).rejects.toMatchObject({ code: "PAYMENT_UNKNOWN" });
+    const { payBefore, accepted } = t.client.pendingPayments[0];
+    expect(accepted.extra!.expiresAt).toBe(START + accepted.maxTimeoutSeconds);
+    expect(payBefore! - (START - 60)).toBeLessThan(accepted.maxTimeoutSeconds);
+  });
+
   const sessionTopup = { url: TOPUP, topupAmountXno: "0.0003" };
 
   it("renews the session it has instead of paying for another one", async () => {
@@ -305,6 +356,41 @@ describe("redirects of a paid request", () => {
       code: "INVALID_402_CHALLENGE",
     });
     expect(pay).not.toHaveBeenCalled();
+  });
+
+  it.each([307, 308])("are refused before payment in a browser for a POST (%i)", async (status) => {
+    const shop = await listen((req, res) => {
+      if (req.url === "/old") return void res.writeHead(status, { Location: "/new" }).end();
+      if (req.headers["payment-signature"]) return void res.end("paid");
+      res.writeHead(402, { "PAYMENT-REQUIRED": paymentRequired("x") }).end();
+    });
+    // As in a browser: a redirect that is not followed shows neither its status nor its target.
+    const browserFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const res = await fetch(input, init);
+      if (init?.redirect !== "manual" || res.status < 300 || res.status > 399) return res;
+      return { type: "opaqueredirect", status: 0, headers: new Headers() } as Response;
+    }) as typeof fetch;
+    const send = vi.fn(async () => ({ hash: "A".repeat(64) }));
+    const webNano = { isWebNano: true, send };
+    const pay = vi.fn(newSigner().pay);
+    vi.stubGlobal("location", { href: `${shop}/page` });
+    vi.stubGlobal("window", { nano: webNano, webNano });
+    try {
+      const client = new Nano402Client({ signer: { pay }, fetchImpl: browserFetch });
+      const widget = createNano402BrowserFetch({ autoPayWithWebNano: true, fetchImpl: browserFetch });
+      const direct = new RegExp(`Nothing was paid; call ${shop}/new directly`);
+      const post = { method: "POST", body: "x" };
+      await expect(client.fetch(`${shop}/old`, post)).rejects.toThrow(direct);
+      await expect(widget(`${shop}/old`, post)).rejects.toThrow(direct);
+      expect(pay).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+      expect(client.pendingPayments).toHaveLength(0);
+      // The named URL works, and so does a redirected GET.
+      expect(await (await client.fetch(`${shop}/new`, post)).text()).toBe("paid");
+      expect(await (await client.fetch(`${shop}/old`)).text()).toBe("paid");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("still work within one origin, body included", async () => {
