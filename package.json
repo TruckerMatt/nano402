@@ -46,6 +46,7 @@
     }
   },
   "scripts": {
+    "predev": "node scripts/init-dev-vars.mjs",
     "dev": "wrangler dev",
     "predeploy": "npm run build:widget",
     "deploy": "wrangler deploy",

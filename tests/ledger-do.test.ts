@@ -195,7 +195,8 @@ describe("Nano402Ledger Durable Object & client wrapper", () => {
     const { state, store, getAlarmAt } = createFakeDurableObjectState();
     const ledger = new Nano402Ledger(state);
     const client = createDurableObjectLedgerClient(createNamespaceForLedger(ledger));
-    const past = Math.floor(Date.now() / 1000) - 1000;
+    // Redeemed blocks are kept for at least 7 days, see upgrade.test.ts.
+    const past = Math.floor(Date.now() / 1000) - 8 * 86_400;
 
     await client.issueChallenge({
       challengeId: "old-chal",

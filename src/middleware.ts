@@ -37,6 +37,8 @@ export interface Nano402Env {
   MERCHANT_NANO_ADDRESS?: string;
   SESSION_SECRET?: string;
   CHALLENGE_SECRET?: string;
+  /** Name of this site, see Nano402Config.audience. */
+  NANO402_AUDIENCE?: string;
   NANO402_LEDGER?: DurableObjectNamespace;
 }
 
@@ -79,9 +81,25 @@ export interface Nano402Config {
   wsUrl?: string;
   sessionSecret?: string;
   challengeSecret?: string;
+  /**
+   * Name of this site. Invoices and top-up intents are valid only for the site that issued them,
+   * even when another site uses the same secret and address. Defaults to NANO402_AUDIENCE, then to
+   * the host of the request URL. Set it when a server can be reached under several host names, or
+   * accepts any Host header (most Node servers; Cloudflare Workers do not).
+   */
+  audience?: string;
   rpcClient?: NanoRpcClient;
   ledger?: LedgerClient;
   nowSeconds?: () => number;
+}
+
+/** The site name that challenge tokens are bound to. */
+export function resolveAudience(
+  configured: string | undefined,
+  env: Pick<Nano402Env, "NANO402_AUDIENCE">,
+  requestUrl: string
+): string {
+  return configured || env.NANO402_AUDIENCE || new URL(requestUrl).host.toLowerCase();
 }
 
 /** Builds the RPC client from NANO_RPC_URL (comma-separated) and NANO_RPC_MIN_AGREEMENT. */
@@ -154,6 +172,7 @@ export function nano402(config: Nano402Config): MiddlewareHandler {
       return c.json({ error: PLACEHOLDER_SECRET_ERROR }, 500);
     }
     const resourceKey = `${c.req.method.toUpperCase()} ${c.req.path}`;
+    const audience = resolveAudience(config.audience, env, c.req.url);
 
     // A handler that throws or answers 5xx delivered nothing: give the payment back. In Hono an
     // error thrown by a handler ends up in c.error instead of rejecting next().
@@ -212,6 +231,7 @@ export function nano402(config: Nano402Config): MiddlewareHandler {
         network,
         priceRaw: requiredRaw,
         challengeSecret,
+        audience,
         requireChallenge,
         requireConfirmed,
         strictTimestamp,
@@ -278,6 +298,7 @@ export function nano402(config: Nano402Config): MiddlewareHandler {
           iat: requestReceivedAt,
           exp: expiresAt,
           ex: uniqueInvoiceAmount,
+          aud: audience,
         },
         challengeSecret
       );

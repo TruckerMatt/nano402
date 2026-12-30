@@ -46,7 +46,7 @@ describe("a payment belongs to one challenge of one site", () => {
   afterEach(() => restore());
 
   it("does not let another visitor claim a payment by collecting challenges", async () => {
-    const site = newSite("demo");
+    const site = newSite("main");
     const victim = await challenge(site);
     const paid = seedPayment(rpc, victim.amount);
 

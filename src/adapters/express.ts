@@ -45,6 +45,7 @@ export interface ExpressLikeResponse {
   /** Present on real Express/Node responses; used to detect a failed paid handler. */
   statusCode?: number;
   on?(event: string, listener: () => void): unknown;
+  end?(...args: unknown[]): unknown;
 }
 
 export type ExpressNextFunction = (err?: unknown) => void;
@@ -77,6 +78,11 @@ export interface ExpressNano402Options {
   lateProofGraceSeconds?: number;
   sessionSecret?: string;
   challengeSecret?: string;
+  /**
+   * Name of this site, see Nano402Config.audience. Defaults to the Host header, which a client
+   * can forge on most Node servers, so set it when another site shares the secret and address.
+   */
+  audience?: string;
   nowSeconds?: () => number;
 }
 
@@ -92,6 +98,9 @@ function getHeader(
   }
   return undefined;
 }
+
+/** A failed reply waits at most this long for the ledger to take the payment back. */
+const RELEASE_TIMEOUT_MS = 5000;
 
 let sharedMemoryLedger: InMemoryLedgerClient | null = null;
 let processSecret: string | null = null;
@@ -170,6 +179,7 @@ export function expressNano402(opts: ExpressNano402Options) {
         ? `${req.protocol ?? "http"}://${host}${req.originalUrl ?? resourcePath}`
         : (req.originalUrl ?? resourcePath);
 
+      const audience = opts.audience || host?.toLowerCase();
       const getNow = opts.nowSeconds ?? (() => Math.floor(Date.now() / 1000));
       const requestReceivedAt = getNow();
 
@@ -177,8 +187,30 @@ export function expressNano402(opts: ExpressNano402Options) {
       const runPaidHandler = (
         paid: Parameters<typeof releaseFailedPayment>[1]
       ): void => {
+        let released: Promise<void> | null = null;
+        const releaseOnce = () => (released ??= releaseFailedPayment(ledger, paid));
+        const failed = () => (res.statusCode ?? 200) >= 500;
+        // Release before the reply goes out, or an immediate retry would still be refused.
+        const end = res.end;
+        if (typeof end === "function") {
+          let ended = false;
+          res.end = function (this: unknown, ...args: unknown[]) {
+            if (ended) return res;
+            if (!failed()) return end.apply(res, args);
+            ended = true;
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const limit = new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, RELEASE_TIMEOUT_MS);
+            });
+            void Promise.race([releaseOnce(), limit]).then(() => {
+              clearTimeout(timer);
+              end.apply(res, args);
+            });
+            return res;
+          };
+        }
         res.on?.("finish", () => {
-          if ((res.statusCode ?? 200) >= 500) void releaseFailedPayment(ledger, paid);
+          if (failed()) void releaseOnce();
         });
         next();
       };
@@ -216,6 +248,7 @@ export function expressNano402(opts: ExpressNano402Options) {
           network,
           priceRaw: requiredRaw,
           challengeSecret,
+          audience,
           requireChallenge,
           requireConfirmed,
           strictTimestamp,
@@ -271,6 +304,7 @@ export function expressNano402(opts: ExpressNano402Options) {
             iat: requestReceivedAt,
             exp: expiresAt,
             ex: uniqueInvoiceAmount,
+            ...(audience ? { aud: audience } : {}),
           },
           challengeSecret
         );
@@ -321,6 +355,10 @@ export interface ExpressNano402SessionOptions
   rpcUrl?: string;
 }
 
+function isPlainHost(host: string | undefined): host is string {
+  return host !== undefined && /^[a-z0-9.-]+(?::\d{1,5})?$/i.test(host);
+}
+
 async function readRequestBody(req: ExpressLikeRequest): Promise<string | null> {
   if (req.body !== undefined) {
     return typeof req.body === "string" ? req.body : JSON.stringify(req.body);
@@ -360,6 +398,7 @@ export function expressNano402Sessions(opts: ExpressNano402SessionOptions) {
     try {
       const method = (req.method ?? "GET").toUpperCase();
       const path = (req.path ?? req.url ?? "/").split("?")[0];
+      const host = req.get?.("host") ?? getHeader(req.headers, "host");
       const headers = new Headers();
       for (const name of ["authorization", "content-type"]) {
         const value = getHeader(req.headers, name);
@@ -372,7 +411,11 @@ export function expressNano402Sessions(opts: ExpressNano402SessionOptions) {
         body = text;
       }
       const response = await routes.fetch(
-        new Request(`http://localhost${path}`, { method, headers, body })
+        new Request(`http://${isPlainHost(host) ? host : "localhost"}${path}`, {
+          method,
+          headers,
+          body,
+        })
       );
       if (response.status === 404) return next();
       const retryAfter = response.headers.get("Retry-After");

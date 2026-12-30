@@ -11,7 +11,7 @@ import {
   createDurableObjectLedgerClient,
   type LedgerClient,
 } from "./ledger-do";
-import { createRpcClientFromEnv, type Nano402Env } from "./middleware";
+import { createRpcClientFromEnv, resolveAudience, type Nano402Env } from "./middleware";
 import type { NanoRpcClient, NanoSignedStateBlock } from "./rpc";
 import {
   isPlaceholderSecret,
@@ -62,6 +62,8 @@ export interface Nano402SessionRoutesConfig {
   payTo?: string;
   wsUrl?: string;
   sessionSecret?: string;
+  /** See Nano402Config.audience. Must be the same here. */
+  audience?: string;
   rpcClient?: NanoRpcClient;
   ledger?: LedgerClient;
   nowSeconds?: () => number;
@@ -268,6 +270,7 @@ export function createNano402SessionRoutes(
         iat: nowSeconds,
         exp: expiresAt,
         ex: uniqueInvoiceAmount,
+        aud: resolveAudience(config.audience, env, c.req.url),
         ...(boundSessionId ? { sid: boundSessionId } : {}),
       },
       sessionSecret
@@ -370,6 +373,7 @@ export function createNano402SessionRoutes(
           nowSeconds: requestReceivedAt,
           minAmountRaw: minTopupRaw,
           graceSeconds: lateProofGraceSeconds,
+          audience: resolveAudience(config.audience, env, c.req.url),
         }
       );
       if (!verifiedIntent.valid) {
@@ -445,31 +449,35 @@ export function createNano402SessionRoutes(
       hash: hasHash ? String(body.hash).trim() : undefined,
     };
 
+    // The same payment for the same intent was already credited, by a request whose response was
+    // lost or by a parallel one. Hand out that session again without crediting anything.
+    const findCredited = async (hash: string) => {
+      const earlier = intent
+        ? await ledger.findTopup?.({ hash, challengeId: intent.cid })
+        : undefined;
+      if (
+        !earlier?.found ||
+        !earlier.sessionId ||
+        !earlier.creditedRaw ||
+        (intent?.sid && intent.sid !== earlier.sessionId) ||
+        (await ledger.isSessionRevoked?.(earlier.sessionId))
+      ) {
+        return null;
+      }
+      return topupResponse({
+        sessionId: earlier.sessionId,
+        creditedRaw: earlier.creditedRaw,
+        balanceRaw: earlier.balanceRaw ?? "0",
+        transaction: hash,
+        payer: earlier.payer,
+      });
+    };
+
     // Pre-check block replay before touching Nano RPC.
     const candidateHash = resolveCandidateBlockHash(proof);
     if (candidateHash && (await ledger.isBlockClaimed(candidateHash))) {
-      // The same payment for the same intent was already credited: the first response was lost.
-      // Hand out the session again without crediting anything.
-      const earlier = intent
-        ? await ledger.findTopup?.({ hash: candidateHash, challengeId: intent.cid })
-        : undefined;
-      if (
-        earlier?.found &&
-        earlier.sessionId &&
-        earlier.creditedRaw &&
-        (!intent?.sid || intent.sid === earlier.sessionId) &&
-        !(await ledger.isSessionRevoked?.(earlier.sessionId))
-      ) {
-        return c.json(
-          await topupResponse({
-            sessionId: earlier.sessionId,
-            creditedRaw: earlier.creditedRaw,
-            balanceRaw: earlier.balanceRaw ?? "0",
-            transaction: candidateHash,
-            payer: earlier.payer,
-          })
-        );
-      }
+      const credited = await findCredited(candidateHash);
+      if (credited) return c.json(credited);
       return c.json(
         { error: "Block already redeemed", code: "BLOCK_REPLAY" },
         409
@@ -547,6 +555,10 @@ export function createNano402SessionRoutes(
     });
 
     if (!creditRes.credited || !creditRes.balanceRaw) {
+      if (creditRes.code === "BLOCK_REPLAY" || creditRes.code === "INTENT_REDEEMED") {
+        const credited = await findCredited(verification.hash);
+        if (credited) return c.json(credited);
+      }
       return c.json(
         {
           error: creditRes.error ?? "Failed to credit session",
