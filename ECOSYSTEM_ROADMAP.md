@@ -4,7 +4,7 @@
 
 **Owner:** `TruckerMatt`  
 **Last Updated:** 2026-12-30  
-**Scope:** 5 shipped foundation projects + 6 planned projects (Tier 1 Moonshots & Tier 2 High-Impact Tools)
+**Scope:** 6 shipped foundation projects + 5 planned projects (Tier 1 Moonshots & Tier 2 High-Impact Tools)
 
 ---
 
@@ -17,6 +17,7 @@
 | **NanoPlace** (`v0.1.0`) | ✅ Shipped | [TruckerMatt/nano-place](https://github.com/TruckerMatt/nano-place) | [nano-place.betatestermatt.workers.dev](https://nano-place.betatestermatt.workers.dev) | Flagship `1000 × 1000` (1M-pixel) feeless collaborative canvas demonstrating Nano402, batch stamping (≤25 px/TX), prepaid sessions, and Hibernatable WebSockets |
 | **nano-devnet** (`v0.1.0`) | ✅ Shipped | [TruckerMatt/nano-devnet](https://github.com/TruckerMatt/nano-devnet) | `npx nano-devnet` *(local CLI & test lib)* | Anvil/Hardhat-style local Nano block-lattice simulator with real Ed25519/BLAKE2b verification, PoW, JSON-RPC, WebSockets, chaos testing, and built-in Explorer UI |
 | **@nano402/mcp-gateway** (`v0.1.0`) | ✅ Shipped | [TruckerMatt/nano402-mcp-gateway](https://github.com/TruckerMatt/nano402-mcp-gateway) | `npx @nano402/mcp-gateway` *(CLI & MCP server)* | Drop-in Nano402 paywall proxy for any stdio/HTTP MCP server + policy-capped AI agent spending wallet MCP server |
+| **nano-merchant-sidecar** (`v0.1.0`) | ✅ Shipped | [TruckerMatt/nano-merchant-sidecar](https://github.com/TruckerMatt/nano-merchant-sidecar) | `npx nano-merchant-sidecar` *(CLI, daemon & hosted checkout)* | Lightweight HD sub-address invoicing, auto-receive, cold-storage sweeping, hosted checkout UI, and HMAC-signed webhooks |
 
 ---
 
@@ -205,7 +206,7 @@ flowchart TD
 ---
 
 ### 7. Lightweight HD-Invoice & Auto-Receive Merchant Sidecar
-- **Status:** `[ ] Planned`
+- **Status:** `[x] Shipped` — [TruckerMatt/nano-merchant-sidecar](https://github.com/TruckerMatt/nano-merchant-sidecar)
 - **Proposed Repo:** `TruckerMatt/nano-merchant-sidecar`
 - **The Gap:** Nano's 2-step `send`/`receive` state machine is one of the top developer complaints on Reddit. Using a single merchant address forces **unique decimal/wallet-offset hacks** (like `uniqueInvoiceMode: "wallet"`'s 99 micro-steps, which collide at high concurrency). Meanwhile, full BTCPay Server requires hosting a heavy Docker VPS stack.
 - **Technical Architecture:**
