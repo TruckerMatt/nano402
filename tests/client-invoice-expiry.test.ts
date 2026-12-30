@@ -150,12 +150,11 @@ describe.each(["a paid request", "a session top-up"] as const)(
 );
 
 describe("a new invoice", () => {
-  const invoice = (expiresIn: number, date?: number) =>
+  const invoice = (expiresIn: number) =>
     (async () =>
       new Response("pay", {
         status: 402,
         headers: {
-          ...(date ? { Date: new Date(date * 1000).toUTCString() } : {}),
           "PAYMENT-REQUIRED": encodePaymentRequired(
             buildPaymentRequired({
               resource: { url: PAID },
@@ -169,11 +168,11 @@ describe("a new invoice", () => {
       })) as unknown as typeof fetch;
 
   it("is not paid when it is about to expire", async () => {
-    for (const [expiresIn, date] of [[-1], [10], [180, START + 175]] as const) {
+    for (const expiresIn of [-1, 10]) {
       const pay = vi.fn();
       const client = new Nano402Client({
         signer: { pay },
-        fetchImpl: invoice(expiresIn, date),
+        fetchImpl: invoice(expiresIn),
         nowSeconds: () => START,
       });
       await expect(client.fetch(PAID)).rejects.toMatchObject({ code: "INVOICE_EXPIRED" });

@@ -119,19 +119,16 @@ function neverConnected(err: unknown): boolean {
 
 /**
  * Last moment (by the local clock) to start paying. The lifetime counted from the arrival of
- * the invoice holds also when the local clock is slow; the server's own dates can only shorten it.
+ * the invoice holds also when the local clock is slow; the invoice's own date can only shorten it.
  */
 function lastPaymentTime(
   maxTimeoutSeconds: number,
   expiresAt: unknown,
-  receivedAt: number,
-  dateHeader: string | null
+  receivedAt: number
 ): number {
   let lifetime = maxTimeoutSeconds;
   if (typeof expiresAt === "number" && Number.isFinite(expiresAt)) {
     lifetime = Math.min(lifetime, expiresAt - receivedAt);
-    const serverNow = Date.parse(dateHeader ?? "") / 1000;
-    if (Number.isFinite(serverNow)) lifetime = Math.min(lifetime, expiresAt - serverNow);
   }
   return receivedAt + lifetime - Math.min(PAY_MARGIN_SECONDS, maxTimeoutSeconds / 4);
 }
@@ -922,8 +919,7 @@ export class Nano402Client {
         payBefore: lastPaymentTime(
           requirements.maxTimeoutSeconds,
           intentData.expiresAt,
-          intentReceivedAt,
-          intentRes.headers.get("Date")
+          intentReceivedAt
         ),
       },
       opts
@@ -1259,8 +1255,7 @@ export class Nano402Client {
         payBefore: lastPaymentTime(
           accepted.maxTimeoutSeconds,
           accepted.extra?.expiresAt,
-          receivedAt,
-          res.headers.get("Date")
+          receivedAt
         ),
         ...(submitUrl ? { submitUrl } : {}),
       },
