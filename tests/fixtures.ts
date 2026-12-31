@@ -1,5 +1,10 @@
 import { computeStateBlockHash, publicKeyToNanoAddress } from "../src/blake2b";
-import type { NanoSignedStateBlock } from "../src/rpc";
+import { Nano402Ledger } from "../src/ledger-do";
+import type {
+  MockBlockRecord,
+  MockNanoRpcClient,
+  NanoSignedStateBlock,
+} from "../src/rpc";
 
 export const MERCHANT =
   "nano_1b5ggqf3bue5urkm3k6xh9a5iwz6jsqi5d8kd3br5h1gomrmbjofn4a7e11d";
@@ -32,6 +37,57 @@ export function makeValidBlock(
   return { block, hash };
 }
 
+/** Registers a send of exactly `amountRaw` to MERCHANT whose hash chain proves the amount. */
+export function seedPayment(
+  rpc: MockNanoRpcClient,
+  amountRaw: bigint | string,
+  record: Partial<MockBlockRecord> = {},
+  payTo = MERCHANT
+): { block: NanoSignedStateBlock; hash: string } {
+  return rpc.registerSend(
+    { account: PAYER, representative: REP, payTo, amountRaw },
+    record
+  );
+}
+
+/** Answers global fetch like a Nano node backed by the mock ledger. Returns a restore function. */
+export function installNodeFetch(
+  rpc: MockNanoRpcClient,
+  extra: (body: { action?: string; hash?: string }) => unknown = () => undefined
+): () => void {
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as {
+      action?: string;
+      hash?: string;
+      block?: NanoSignedStateBlock;
+    };
+    if (body.action === "block_info") return Response.json(await rpc.blockInfo(body.hash!));
+    if (body.action === "process") return Response.json(await rpc.process(body.block!));
+    return Response.json(extra(body) ?? { error: "Unknown command" });
+  }) as typeof fetch;
+  return () => {
+    globalThis.fetch = original;
+  };
+}
+
+/** A Durable Object namespace with one in-memory ledger per name. */
+export function createFakeLedgerNamespace(): DurableObjectNamespace {
+  const ledgers = new Map<string, Nano402Ledger>();
+  return {
+    idFromName: (name: string) => name as unknown as DurableObjectId,
+    get: (id: DurableObjectId) => {
+      const name = id as unknown as string;
+      const ledger = ledgers.get(name) ?? new Nano402Ledger(createFakeDurableObjectState().state);
+      ledgers.set(name, ledger);
+      return {
+        fetch: (input: RequestInfo | URL, init?: RequestInit) =>
+          ledger.fetch(new Request(input as string, init as RequestInit)),
+      } as unknown as DurableObjectStub;
+    },
+  } as unknown as DurableObjectNamespace;
+}
+
 export function createFakeDurableObjectState() {
   const store = new Map<string, unknown>();
   let alarmAt: number | null = null;
@@ -42,7 +98,11 @@ export function createFakeDurableObjectState() {
     get: <T>(key: string) => Promise<T | undefined>;
     put: (keyOrEntries: string | Record<string, unknown>, value?: unknown) => Promise<void>;
     delete: (keyOrKeys: string | string[]) => Promise<boolean | number>;
-    list: <T>(options?: { prefix?: string }) => Promise<Map<string, T>>;
+    list: <T>(options?: {
+      prefix?: string;
+      limit?: number;
+      startAfter?: string;
+    }) => Promise<Map<string, T>>;
     getAlarm: () => Promise<number | null>;
     setAlarm: (scheduledTime: number | Date) => Promise<void>;
     transaction: <T>(fn: (txn: typeof ops) => Promise<T>) => Promise<T>;
@@ -69,13 +129,19 @@ export function createFakeDurableObjectState() {
       }
       return count;
     },
-    async list<T>(options?: { prefix?: string }): Promise<Map<string, T>> {
+    async list<T>(options?: {
+      prefix?: string;
+      limit?: number;
+      startAfter?: string;
+    }): Promise<Map<string, T>> {
       const result = new Map<string, T>();
       const prefix = options?.prefix ?? "";
-      for (const [k, v] of store) {
-        if (k.startsWith(prefix)) {
-          result.set(k, v as T);
-        }
+      // Like Cloudflare: sorted by key, honouring limit and startAfter.
+      for (const k of [...store.keys()].sort()) {
+        if (!k.startsWith(prefix)) continue;
+        if (options?.startAfter !== undefined && k <= options.startAfter) continue;
+        if (options?.limit !== undefined && result.size >= options.limit) break;
+        result.set(k, store.get(k) as T);
       }
       return result;
     },

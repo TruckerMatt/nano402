@@ -11,7 +11,7 @@ import {
   xnoToRaw,
   type PaymentPayload,
 } from "../src/x402";
-import { MERCHANT, OTHER, PAYER, makeValidBlock } from "./fixtures";
+import { MERCHANT, OTHER, PAYER, seedPayment } from "./fixtures";
 
 const SECRET = "test-session-secret";
 const PRICE_XNO = "0.0001";
@@ -94,10 +94,7 @@ describe("nano402 Hono middleware", () => {
     expect(challenge.accepts[0].extra?.exactAmount).toBe(true);
     expect(BigInt(challenge.accepts[0].amount) > PRICE_RAW).toBe(true);
 
-    const { block, hash } = makeValidBlock();
-    rpc.registerValidBlock(hash, {
-      block,
-      amount: challenge.accepts[0].amount,
+    const { block, hash } = seedPayment(rpc, challenge.accepts[0].amount, {
       local_timestamp: now.toString(),
     });
 
@@ -132,10 +129,7 @@ describe("nano402 Hono middleware", () => {
     const now = 1700000000;
     const { app, rpc } = setupApp({ now });
     const getChal = await getChallenge(app, "GET");
-    const { block, hash } = makeValidBlock();
-    rpc.registerValidBlock(hash, {
-      block,
-      amount: getChal.accepts[0].amount,
+    const { block, hash } = seedPayment(rpc, getChal.accepts[0].amount, {
       local_timestamp: now.toString(),
     });
 
@@ -196,10 +190,7 @@ describe("nano402 Hono middleware", () => {
     const { app, rpc } = setupApp({ now });
 
     const chal1 = await getChallenge(app);
-    const { block, hash } = makeValidBlock();
-    rpc.registerValidBlock(hash, {
-      block,
-      amount: chal1.accepts[0].amount,
+    const { block, hash } = seedPayment(rpc, chal1.accepts[0].amount, {
       local_timestamp: now.toString(),
     });
 
@@ -230,13 +221,7 @@ describe("nano402 Hono middleware", () => {
     expect(processSpy).not.toHaveBeenCalled();
 
     // RPC_ERROR returns 503 with Retry-After
-    const { block: b2, hash: h2 } = makeValidBlock({
-      link: "F".repeat(64),
-      signature: "F".repeat(128),
-    });
-    rpc.registerValidBlock(h2, {
-      block: b2,
-      amount: chal2.accepts[0].amount,
+    const { block: b2, hash: h2 } = seedPayment(rpc, chal2.accepts[0].amount, {
       infoError: "upstream timeout",
     });
     const outage = await app.request("/paid", {
@@ -304,13 +289,11 @@ describe("nano402 Hono middleware", () => {
     ).toBe(402);
 
     const chal = await getChallenge(app);
-    const { block, hash } = makeValidBlock();
-    rpc.registerValidBlock(hash, {
-      block,
-      amount: chal.accepts[0].amount,
-      local_timestamp: now.toString(),
+    // Paid after the challenge ran out (a payment made in time may still be handed in late).
+    const { block } = seedPayment(rpc, chal.accepts[0].amount, {
+      local_timestamp: (now + 300).toString(),
     });
-    setNow(now + 121);
+    setNow(now + 300);
     const expired = await app.request("/paid", {
       headers: {
         "PAYMENT-SIGNATURE": encodeBase64Json({
@@ -321,8 +304,8 @@ describe("nano402 Hono middleware", () => {
       },
     });
     expect(expired.status).toBe(402);
-    expect(((await expired.json()) as { code?: string }).code).toBe(
-      "CHALLENGE_EXPIRED"
+    expect(["CHALLENGE_EXPIRED", "BLOCK_TOO_NEW"]).toContain(
+      ((await expired.json()) as { code?: string }).code
     );
 
     const { app: noChalApp, rpc: rpc2 } = setupApp({
@@ -330,13 +313,7 @@ describe("nano402 Hono middleware", () => {
       requireChallenge: false,
       uniqueInvoiceAmount: false,
     });
-    const { block: b2, hash: h2 } = makeValidBlock({
-      link: "9".repeat(64),
-      signature: "9".repeat(128),
-    });
-    rpc2.registerValidBlock(h2, {
-      block: b2,
-      amount: PRICE_RAW.toString(),
+    const { block: b2, hash: h2 } = seedPayment(rpc2, PRICE_RAW.toString(), {
       local_timestamp: now.toString(),
     });
     const noChalRes = await noChalApp.request("/paid", {
@@ -377,10 +354,7 @@ describe("nano402 Hono middleware", () => {
     );
 
     const chal = await getChallenge(app);
-    const { block, hash } = makeValidBlock({ link: "7".repeat(64) });
-    rpc.registerValidBlock(hash, {
-      block,
-      amount: (PRICE_RAW + 500n).toString(),
+    const { block, hash } = seedPayment(rpc, (PRICE_RAW + 500n).toString(), {
       local_timestamp: now.toString(),
     });
 

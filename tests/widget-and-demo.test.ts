@@ -2,7 +2,12 @@ import { describe, it, expect, afterEach } from "vitest";
 import { bytesToHex, nanoAddressToPublicKey } from "../src/blake2b";
 import app from "../src/index";
 import { Nano402Ledger } from "../src/ledger-do";
-import { SANDBOX_INITIAL_BALANCE_RAW } from "../src/sandbox-rpc";
+import { MockNanoRpcClient, type NanoSignedStateBlock } from "../src/rpc";
+import {
+  SANDBOX_ACCOUNT,
+  SANDBOX_INITIAL_BALANCE_RAW,
+  SANDBOX_OPEN_BLOCK_HASH,
+} from "../src/sandbox-rpc";
 import { createNano402BrowserFetch, renderPaymentQrSvg } from "../src/widget";
 import {
   decodePaymentRequired,
@@ -11,7 +16,16 @@ import {
   rawToXno,
   xnoToRaw,
 } from "../src/x402";
-import { MERCHANT, OTHER, createFakeDurableObjectState } from "./fixtures";
+import {
+  MERCHANT,
+  OTHER,
+  PAYER,
+  REP,
+  createFakeDurableObjectState,
+  createFakeLedgerNamespace,
+  installNodeFetch,
+  seedPayment,
+} from "./fixtures";
 
 function installMinimalDom() {
   const listeners = new Map<string, Array<(evt: unknown) => void>>();
@@ -385,9 +399,9 @@ describe("widget, QR endpoint, and demo page routes", () => {
       const hexSeq = (blockSeq++).toString(16).padStart(64, "0").toUpperCase();
       return {
         type: "state" as const,
-        account: OTHER,
-        previous: hexSeq,
-        representative: OTHER,
+        account: SANDBOX_ACCOUNT,
+        previous: SANDBOX_OPEN_BLOCK_HASH,
+        representative: SANDBOX_ACCOUNT,
         balance: (SANDBOX_INITIAL_BALANCE_RAW - BigInt(amountRaw)).toString(),
         link: merchantPubKeyHex,
         signature: hexSeq.repeat(2),
@@ -532,142 +546,116 @@ describe("widget, QR endpoint, and demo page routes", () => {
   });
 
   it("supports GET /api/check-payment across receivable, self-send, and receive blocks", async () => {
-    const ledger = new Nano402Ledger(createFakeDurableObjectState().state);
-    const ns = {
-      idFromName: () => ({} as DurableObjectId),
-      get: () =>
-        ({
-          fetch: (input: RequestInfo | URL, init?: RequestInit) =>
-            ledger.fetch(new Request(input, init)),
-        }) as unknown as DurableObjectStub,
-    } as unknown as DurableObjectNamespace;
-
     const env = {
       NANO_RPC_URL: "https://rpc.mock.test",
       MERCHANT_NANO_ADDRESS: MERCHANT,
       SESSION_SECRET: "check-payment-secret-32-bytes!!!!",
-      NANO402_LEDGER: ns,
+      NANO402_LEDGER: createFakeLedgerNamespace(),
     };
-
-    // Rejects invalid amount with 400
-    expect(
-      (await app.request("/api/check-payment?amount=abc", {}, env)).status
-    ).toBe(400);
-    expect(
-      (await app.request("/api/check-payment?amount=0", {}, env)).status
-    ).toBe(400);
-
-    const origFetch = globalThis.fetch;
-    const targetAmount = "147000000000000000000000000";
-    const staleRecHash = "9".repeat(64);
-    const sendHashRec = "1".repeat(64);
-    const sendHashSelf = "2".repeat(64);
-    const receiveHash = "3".repeat(64);
-    const sendHashLinked = "4".repeat(64);
-    let scenario: "receivable" | "self" | "receive" = "receivable";
+    const rpc = new MockNanoRpcClient();
+    let receivable: Record<string, unknown> = {};
+    let history: unknown[] = [];
+    const restore = installNodeFetch(rpc, (body) => {
+      if (body.action === "receivable") return { blocks: receivable };
+      if (body.action === "account_history") return { history };
+    });
     const nowSec = Math.floor(Date.now() / 1000);
-
-    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
-      const body = JSON.parse(String(init?.body ?? "{}")) as {
-        action?: string;
-        hash?: string;
-      };
-      if (body.action === "receivable") {
-        if (scenario === "receivable") {
-          return new Response(
-            JSON.stringify({
-              blocks: {
-                [staleRecHash]: { amount: targetAmount, source: OTHER },
-                [sendHashRec]: { amount: targetAmount, source: OTHER },
-              },
-            })
-          );
-        }
-        return new Response(JSON.stringify({ blocks: [] }));
-      }
-      if (body.action === "account_history") {
-        if (scenario === "self") {
-          return new Response(
-            JSON.stringify({
-              history: [
-                {
-                  type: "send",
-                  account: MERCHANT,
-                  amount: targetAmount,
-                  local_timestamp: String(nowSec),
-                  hash: sendHashSelf,
-                },
-              ],
-            })
-          );
-        }
-        return new Response(
-          JSON.stringify({
-            history: [
-              {
-                type: "receive",
-                account: OTHER,
-                amount: targetAmount,
-                local_timestamp: String(nowSec),
-                hash: receiveHash,
-              },
-            ],
-          })
-        );
-      }
-      if (body.action === "block_info" && body.hash === staleRecHash) {
-        return new Response(
-          JSON.stringify({ local_timestamp: String(nowSec - 3600) })
-        );
-      }
-      if (body.action === "block_info" && body.hash === sendHashRec) {
-        return new Response(
-          JSON.stringify({ local_timestamp: String(nowSec) })
-        );
-      }
-      if (body.action === "block_info" && body.hash === receiveHash) {
-        return new Response(
-          JSON.stringify({ contents: { link: sendHashLinked } })
-        );
-      }
-      return new Response(JSON.stringify({}), { status: 404 });
-    }) as typeof fetch;
+    const newChallenge = async () => {
+      const res = await app.request("/api/paid", {}, env);
+      const pr = decodePaymentRequired(res.headers.get("PAYMENT-REQUIRED")!);
+      if (!pr.ok) throw new Error(pr.error);
+      const { amount, extra } = pr.value.accepts[0];
+      return { amount, token: extra!.challengeId!, accepted: pr.value.accepts[0] };
+    };
+    const check = (token: string) =>
+      app.request("/api/check-payment", { headers: { "X-Nano402-Challenge": token } }, env);
 
     try {
-      // 1. Finds receivable send block
-      const r1 = await app.request(
-        `/api/check-payment?amount=${targetAmount}`,
-        {},
-        env
-      );
+      // Without the signed challenge nobody learns which block paid an amount.
+      const first = await newChallenge();
+      const paid = seedPayment(rpc, first.amount);
+      const stale = seedPayment(rpc, first.amount, {
+        local_timestamp: String(nowSec - 3600),
+      });
+      receivable = {
+        [stale.hash]: { amount: first.amount, source: PAYER },
+        [paid.hash]: { amount: first.amount, source: PAYER },
+      };
+      for (const path of [
+        `/api/check-payment?amount=${first.amount}`,
+        `/api/check-payment?amount=${first.amount}&since=0`,
+      ]) {
+        const res = await app.request(path, {}, env);
+        expect(res.status).toBe(401);
+        expect(JSON.stringify(await res.json())).not.toContain(paid.hash);
+      }
+      expect((await check(`${first.token}x`)).status).toBe(401);
+
+      // 1. Finds the receivable send block, skipping the stale one
+      const r1 = await check(first.token);
       expect(r1.status).toBe(200);
-      expect(await r1.json()).toEqual({ found: true, hash: sendHashRec });
+      expect(await r1.json()).toEqual({ found: true, hash: paid.hash });
 
-      // Claiming that block makes check-payment skip it
-      await ledger.fetch(
-        new Request("https://ledger/claim-block", {
-          method: "POST",
-          body: JSON.stringify({ hash: sendHashRec }),
-        })
-      );
-      scenario = "self";
-      const r2 = await app.request(
-        `/api/check-payment?amount=${targetAmount}`,
-        {},
+      // Redeeming that block makes check-payment skip it
+      const redeemed = await app.request(
+        "/api/paid",
+        {
+          headers: {
+            "PAYMENT-SIGNATURE": encodeBase64Json({
+              x402Version: 2,
+              accepted: first.accepted,
+              payload: { hash: paid.hash, challengeId: first.token },
+            }),
+          },
+        },
         env
       );
-      expect(await r2.json()).toEqual({ found: true, hash: sendHashSelf });
+      expect(redeemed.status).toBe(200);
+      expect(await (await check(first.token)).json()).toEqual({ found: false });
 
-      // 3. Resolves receive block -> linked send block hash via block_info
-      scenario = "receive";
-      const r3 = await app.request(
-        `/api/check-payment?amount=${targetAmount}`,
-        {},
-        env
-      );
-      expect(await r3.json()).toEqual({ found: true, hash: sendHashLinked });
+      // 2. Self-send in the account history
+      receivable = {};
+      const second = await newChallenge();
+      const self = seedPayment(rpc, second.amount);
+      history = [
+        {
+          type: "send",
+          account: MERCHANT,
+          amount: second.amount,
+          local_timestamp: String(nowSec),
+          hash: self.hash,
+        },
+      ];
+      expect(await (await check(second.token)).json()).toEqual({
+        found: true,
+        hash: self.hash,
+      });
+
+      // 3. Resolves a receive block to the linked send block
+      const third = await newChallenge();
+      const linked = seedPayment(rpc, third.amount);
+      const receiveHash = "3".repeat(64);
+      const receiveBlock: NanoSignedStateBlock = { ...linked.block, link: linked.hash };
+      rpc.registerValidBlock(receiveHash, {
+        block: receiveBlock,
+        amount: third.amount,
+        subtype: "receive",
+      });
+      history = [
+        {
+          type: "receive",
+          account: PAYER,
+          amount: third.amount,
+          local_timestamp: String(nowSec),
+          hash: receiveHash,
+        },
+      ];
+      expect(await (await check(third.token)).json()).toEqual({
+        found: true,
+        hash: linked.hash,
+      });
     } finally {
-      globalThis.fetch = origFetch;
+      restore();
     }
   });
 

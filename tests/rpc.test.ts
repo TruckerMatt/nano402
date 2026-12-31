@@ -132,6 +132,7 @@ describe("HttpNanoRpcClient", () => {
     const client = new HttpNanoRpcClient(
       "https://rpc1.example.test, https://rpc2.example.test, https://rpc3.example.test",
       {
+        minAgreement: 1,
         fetchImpl: async (url) => {
           const u = String(url);
           called.push(u);
@@ -164,6 +165,7 @@ describe("HttpNanoRpcClient", () => {
     const client = new HttpNanoRpcClient(
       "https://rpc1.example.test, https://rpc2.example.test, https://rpc3.example.test",
       {
+        minAgreement: 1,
         fetchImpl: async (url) => {
           const u = String(url);
           called.push(u);
@@ -190,7 +192,7 @@ describe("HttpNanoRpcClient", () => {
       "https://rpc3.example.test",
     ]);
 
-    // Deterministic "Old block" on process() must NOT unnecessarily hit fallback
+    // "Old block" on process() is the answer, but as one node can be wrong, all get the block
     const procCalled: string[] = [];
     const { block } = makeValidBlock();
     const procClient = new HttpNanoRpcClient(
@@ -205,6 +207,6 @@ describe("HttpNanoRpcClient", () => {
       }
     );
     expect(await procClient.process(block)).toEqual({ error: "Old block" });
-    expect(procCalled).toEqual(["https://rpc1.example.test"]);
+    expect(procCalled).toEqual(["https://rpc1.example.test", "https://rpc2.example.test"]);
   });
 });

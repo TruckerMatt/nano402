@@ -4,6 +4,7 @@ export * from "./x402";
 export * from "./rpc";
 export * from "./session";
 export * from "./ledger-do";
+export * from "./settlement";
 export * from "./middleware";
 export type { Nano402PaymentContext } from "./middleware";
 export * from "./sessions-routes";

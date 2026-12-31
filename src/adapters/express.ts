@@ -1,20 +1,26 @@
 import {
   generateUniqueInvoiceAmount,
   signChallengeToken,
-  verifyChallengeToken,
 } from "../challenge";
 import { InMemoryLedgerClient, type LedgerClient } from "../ledger-do";
 import { HttpNanoRpcClient, type NanoRpcClient } from "../rpc";
-import { parseBearerToken, verifySessionToken } from "../session";
+import {
+  isPlaceholderSecret,
+  parseBearerToken,
+  PLACEHOLDER_SECRET_ERROR,
+  verifySessionToken,
+} from "../session";
+import {
+  createNano402SessionRoutes,
+  type Nano402SessionRoutesConfig,
+} from "../sessions-routes";
+import { releaseFailedPayment, settlePaymentHeader } from "../settlement";
 import {
   buildPaymentRequired,
-  decodePaymentSignature,
   encodePaymentRequired,
   encodePaymentResponse,
   isValidNanoAddress,
   normalizeNanoAddress,
-  resolveCandidateBlockHash,
-  verifyAndSettleNanoPayment,
   xnoToRaw,
   type NanoNetwork,
 } from "../x402";
@@ -28,12 +34,18 @@ export interface ExpressLikeRequest {
   path?: string;
   protocol?: string;
   get?: (name: string) => string | undefined;
+  /** Parsed by express.json() when that is installed. */
+  body?: unknown;
 }
 
 export interface ExpressLikeResponse {
   setHeader(name: string, value: string): unknown;
   status(code: number): ExpressLikeResponse;
   json(body: unknown): unknown;
+  /** Present on real Express/Node responses; used to detect a failed paid handler. */
+  statusCode?: number;
+  on?(event: string, listener: () => void): unknown;
+  end?(...args: unknown[]): unknown;
 }
 
 export type ExpressNextFunction = (err?: unknown) => void;
@@ -41,8 +53,14 @@ export type ExpressNextFunction = (err?: unknown) => void;
 export interface ExpressNano402Options {
   payTo: string;
   priceXno: string;
+  /** One RPC URL, or several separated by commas (then 2 of them must agree). */
   rpcUrl?: string;
   rpcClient?: NanoRpcClient;
+  /**
+   * Where payments and balances are stored. Defaults to memory shared by all Nano402 Express
+   * handlers in this process: a restart forgets every prepaid balance and redeemed block, so
+   * use a persistent ledger in production.
+   */
   ledger?: LedgerClient;
   network?: NanoNetwork;
   wsUrl?: string;
@@ -56,8 +74,15 @@ export interface ExpressNano402Options {
   confirmTimeoutMs?: number;
   confirmPollIntervalMs?: number;
   maxBlockAgeSeconds?: number;
+  /** See Nano402Config.lateProofGraceSeconds. Defaults to 3600. */
+  lateProofGraceSeconds?: number;
   sessionSecret?: string;
   challengeSecret?: string;
+  /**
+   * Name of this site, see Nano402Config.audience. Defaults to the Host header, which a client
+   * can forge on most Node servers, so set it when another site shares the secret and address.
+   */
+  audience?: string;
   nowSeconds?: () => number;
 }
 
@@ -72,6 +97,33 @@ function getHeader(
     }
   }
   return undefined;
+}
+
+/** A failed reply waits at most this long for the ledger to take the payment back. */
+const RELEASE_TIMEOUT_MS = 5000;
+
+let sharedMemoryLedger: InMemoryLedgerClient | null = null;
+let processSecret: string | null = null;
+
+/** One ledger per process, so that sessions and redeemed blocks are shared by all routes. */
+function defaultLedger(): LedgerClient {
+  if (!sharedMemoryLedger) {
+    sharedMemoryLedger = new InMemoryLedgerClient();
+    console.warn(
+      "nano402: no ledger configured, keeping payments and prepaid balances in memory only. They are lost on restart; pass a persistent ledger in production."
+    );
+  }
+  return sharedMemoryLedger;
+}
+
+/** Random per-process secret, so that unpaid 402 responses never have to be stored. */
+function defaultChallengeSecret(): string {
+  if (!processSecret) {
+    processSecret = Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) =>
+      b.toString(16).padStart(2, "0")
+    ).join("");
+  }
+  return processSecret;
 }
 
 export function expressNano402(opts: ExpressNano402Options) {
@@ -90,11 +142,19 @@ export function expressNano402(opts: ExpressNano402Options) {
   const confirmPollIntervalMs = opts.confirmPollIntervalMs ?? 250;
   const maxBlockAgeSeconds = opts.maxBlockAgeSeconds ?? 600;
   const mimeType = opts.mimeType ?? "application/json";
-  const ledger = opts.ledger ?? new InMemoryLedgerClient();
+  const ledger = opts.ledger ?? defaultLedger();
   const rpc =
     opts.rpcClient ??
     (opts.rpcUrl ? new HttpNanoRpcClient(opts.rpcUrl) : null);
-  const challengeSecret = opts.challengeSecret ?? opts.sessionSecret;
+  // With a custom ledger but no secret, challenges are stored in that ledger, because several
+  // processes may share it. With the in-memory default a per-process secret does the job.
+  const challengeSecret =
+    opts.challengeSecret ??
+    opts.sessionSecret ??
+    (opts.ledger ? undefined : defaultChallengeSecret());
+  if (isPlaceholderSecret(challengeSecret) || isPlaceholderSecret(opts.sessionSecret)) {
+    throw new Error(PLACEHOLDER_SECRET_ERROR);
+  }
 
   return async (
     req: ExpressLikeRequest,
@@ -119,8 +179,41 @@ export function expressNano402(opts: ExpressNano402Options) {
         ? `${req.protocol ?? "http"}://${host}${req.originalUrl ?? resourcePath}`
         : (req.originalUrl ?? resourcePath);
 
+      const audience = opts.audience || host?.toLowerCase();
       const getNow = opts.nowSeconds ?? (() => Math.floor(Date.now() / 1000));
       const requestReceivedAt = getNow();
+
+      // A handler that answers 5xx (also via next(err)) delivered nothing: give the payment back.
+      const runPaidHandler = (
+        paid: Parameters<typeof releaseFailedPayment>[1]
+      ): void => {
+        let released: Promise<void> | null = null;
+        const releaseOnce = () => (released ??= releaseFailedPayment(ledger, paid));
+        const failed = () => (res.statusCode ?? 200) >= 500;
+        // Release before the reply goes out, or an immediate retry would still be refused.
+        const end = res.end;
+        if (typeof end === "function") {
+          let ended = false;
+          res.end = function (this: unknown, ...args: unknown[]) {
+            if (ended) return res;
+            if (!failed()) return end.apply(res, args);
+            ended = true;
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const limit = new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, RELEASE_TIMEOUT_MS);
+            });
+            void Promise.race([releaseOnce(), limit]).then(() => {
+              clearTimeout(timer);
+              end.apply(res, args);
+            });
+            return res;
+          };
+        }
+        res.on?.("finish", () => {
+          if (failed()) void releaseOnce();
+        });
+        next();
+      };
 
       // 1. Optional HMAC-SHA256 signed Bearer session metering
       const bearerToken = parseBearerToken(getHeader(req.headers, "authorization"));
@@ -135,7 +228,11 @@ export function expressNano402(opts: ExpressNano402Options) {
           );
           if (debitRes.ok) {
             res.setHeader("X-Nano402-Balance-Raw", debitRes.balanceRaw);
-            return next();
+            return runPaidHandler({
+              method: "session",
+              sessionId: verified.payload.sid,
+              costRaw: requiredRaw.toString(),
+            });
           }
         }
       }
@@ -143,220 +240,33 @@ export function expressNano402(opts: ExpressNano402Options) {
       // 2. x402 v2 PAYMENT-SIGNATURE verification & settlement
       const sigHeader = getHeader(req.headers, "payment-signature");
       if (sigHeader) {
-        const decoded = decodePaymentSignature(sigHeader);
-        if (!decoded.ok) {
-          return res.status(402).json({
-            error: decoded.error,
-            code: "INVALID_PAYMENT_HEADER",
-          });
-        }
-
-        const payment = decoded.value;
-        const accepted = payment.accepted;
-
-        if (accepted.scheme !== "exact") {
-          return res.status(402).json({
-            error: "Unsupported payment scheme (expected exact)",
-            code: "INVALID_REQUIREMENTS",
-          });
-        }
-
-        if (accepted.network !== network) {
-          return res.status(402).json({
-            error: `Network mismatch: expected ${network}, got ${accepted.network}`,
-            code: "NETWORK_MISMATCH",
-          });
-        }
-
-        if (accepted.asset !== "XNO") {
-          return res.status(402).json({
-            error: "Unsupported payment asset (expected XNO)",
-            code: "INVALID_REQUIREMENTS",
-          });
-        }
-
-        if (
-          !isValidNanoAddress(accepted.payTo) ||
-          normalizeNanoAddress(accepted.payTo) !== normalizedPayTo
-        ) {
-          return res.status(402).json({
-            error: "Payment destination does not match merchant address",
-            code: "DESTINATION_MISMATCH",
-          });
-        }
-
-        if (BigInt(accepted.amount) < requiredRaw) {
-          return res.status(402).json({
-            error: "Accepted amount is below required price",
-            code: "INSUFFICIENT_AMOUNT",
-          });
-        }
-
-        const payloadChallengeId =
-          typeof payment.payload.challengeId === "string" &&
-          payment.payload.challengeId.trim().length > 0
-            ? payment.payload.challengeId.trim()
-            : undefined;
-        const extraChallengeId =
-          typeof accepted.extra?.challengeId === "string" &&
-          accepted.extra.challengeId.trim().length > 0
-            ? accepted.extra.challengeId.trim()
-            : undefined;
-
-        if (
-          payloadChallengeId &&
-          extraChallengeId &&
-          payloadChallengeId !== extraChallengeId
-        ) {
-          return res.status(402).json({
-            error: "Challenge ID mismatch between payload and accepted requirements",
-            code: "CHALLENGE_MISMATCH",
-          });
-        }
-
-        const challengeTokenOrId = payloadChallengeId ?? extraChallengeId;
-
-        let expectedRawAmount = requiredRaw;
-        let exactAmount = false;
-        let minBlockTimestamp: number | undefined;
-        let redeemChallengeId: string | undefined;
-        let statelessChallenge = false;
-        let challengeExpiresAt: number | undefined;
-
-        if (requireChallenge) {
-          if (!challengeTokenOrId) {
-            return res.status(402).json({
-              error: "Payment challengeId is required",
-              code: "CHALLENGE_REQUIRED",
-            });
-          }
-
-          if (challengeSecret && challengeTokenOrId.includes(".")) {
-            const verifiedChal = await verifyChallengeToken(
-              challengeTokenOrId,
-              challengeSecret,
-              {
-                resource: resourceKey,
-                payTo: normalizedPayTo,
-                network,
-                nowSeconds: requestReceivedAt,
-                minAmountRaw: requiredRaw,
-              }
-            );
-            if (!verifiedChal.valid) {
-              return res.status(verifiedChal.status).json({
-                error: verifiedChal.error,
-                code: verifiedChal.code,
-              });
-            }
-            if (BigInt(accepted.amount) !== BigInt(verifiedChal.payload.a)) {
-              return res.status(402).json({
-                error: "Accepted amount does not match signed challenge",
-                code: "CHALLENGE_MISMATCH",
-              });
-            }
-            redeemChallengeId = verifiedChal.payload.cid;
-            expectedRawAmount = BigInt(verifiedChal.payload.a);
-            exactAmount = verifiedChal.payload.ex;
-            minBlockTimestamp = verifiedChal.payload.iat;
-            challengeExpiresAt = verifiedChal.payload.exp;
-            statelessChallenge = true;
-          } else {
-            const preCheck = await ledger.verifyChallenge({
-              challengeId: challengeTokenOrId,
-              resource: resourceKey,
-              payTo: normalizedPayTo,
-              network,
-              nowSeconds: requestReceivedAt,
-            });
-
-            if (!preCheck.valid || !preCheck.challenge) {
-              return res.status(preCheck.status).json({
-                error: preCheck.error ?? "Invalid payment challenge",
-                code: preCheck.code,
-              });
-            }
-
-            if (BigInt(accepted.amount) !== BigInt(preCheck.challenge.amountRaw)) {
-              return res.status(402).json({
-                error: "Accepted amount does not match issued challenge",
-                code: "CHALLENGE_MISMATCH",
-              });
-            }
-
-            redeemChallengeId = preCheck.challenge.challengeId;
-            expectedRawAmount = BigInt(preCheck.challenge.amountRaw);
-            exactAmount = preCheck.challenge.exactAmount === true;
-            minBlockTimestamp = preCheck.challenge.issuedAt;
-            challengeExpiresAt = preCheck.challenge.expiresAt;
-          }
-        }
-
-        // Pre-check block replay before calling Nano RPC.
-        const candidateHash = resolveCandidateBlockHash(payment.payload);
-        if (candidateHash && (await ledger.isBlockClaimed(candidateHash))) {
-          return res.status(409).json({
-            error: "Block already redeemed",
-            code: "BLOCK_REPLAY",
-          });
-        }
-
-        if (!rpc) {
-          return res.status(500).json({
-            error: "Server misconfigured: provide rpcUrl or rpcClient",
-          });
-        }
-
-        const verification = await verifyAndSettleNanoPayment(rpc, payment.payload, {
-          expectedPayTo: normalizedPayTo,
-          expectedRawAmount,
-          exactAmount,
+        const settled = await settlePaymentHeader(sigHeader, {
+          ledger,
+          rpc,
+          resource: resourceKey,
+          payTo: normalizedPayTo,
+          network,
+          priceRaw: requiredRaw,
+          challengeSecret,
+          audience,
+          requireChallenge,
           requireConfirmed,
+          strictTimestamp,
           confirmTimeoutMs,
           confirmPollIntervalMs,
-          minBlockTimestamp,
           maxBlockAgeSeconds,
-          strictTimestamp,
+          lateProofGraceSeconds: opts.lateProofGraceSeconds,
+          requestReceivedAt,
           nowSeconds: getNow,
         });
 
-        if (!verification.valid || !verification.hash) {
-          if (verification.code === "RPC_ERROR") {
-            res.setHeader("Retry-After", "5");
-            return res.status(503).json({
-              error: verification.error ?? "Nano RPC unavailable",
-              code: verification.code,
-            });
+        if (!settled.ok) {
+          if (settled.retryAfterSeconds !== undefined) {
+            res.setHeader("Retry-After", String(settled.retryAfterSeconds));
           }
-          return res.status(402).json({
-            error: verification.error ?? "Payment verification failed",
-            code: verification.code,
-          });
-        }
-
-        // When strictTimestamp is disabled, never expire block records (prevents hourly replay).
-        const blockTtlSeconds = strictTimestamp
-          ? Math.max(maxBlockAgeSeconds + 300, 3600)
-          : null;
-        const redeemRes = await ledger.redeem({
-          hash: verification.hash,
-          challengeId: redeemChallengeId,
-          requireChallenge,
-          statelessChallenge,
-          challengeExpiresAt,
-          blockTtlSeconds,
-          resource: resourceKey,
-          payTo: normalizedPayTo,
-          amountRaw: verification.amountRaw ?? expectedRawAmount.toString(),
-          network,
-          payer: verification.payer,
-          nowSeconds: requestReceivedAt,
-        });
-
-        if (!redeemRes.redeemed) {
-          return res.status(redeemRes.status).json({
-            error: redeemRes.error ?? "Payment redemption failed",
-            code: redeemRes.code,
+          return res.status(settled.status).json({
+            error: settled.error,
+            ...(settled.code ? { code: settled.code } : {}),
           });
         }
 
@@ -364,12 +274,16 @@ export function expressNano402(opts: ExpressNano402Options) {
           "PAYMENT-RESPONSE",
           encodePaymentResponse({
             success: true,
-            transaction: verification.hash,
+            transaction: settled.hash,
             network,
-            payer: verification.payer,
+            payer: settled.payer,
           })
         );
-        return next();
+        return runPaidHandler({
+          method: "x402",
+          hash: settled.hash,
+          challengeId: settled.challengeId,
+        });
       }
 
       // 3. Issue a fresh x402 v2 payment challenge
@@ -390,6 +304,7 @@ export function expressNano402(opts: ExpressNano402Options) {
             iat: requestReceivedAt,
             exp: expiresAt,
             ex: uniqueInvoiceAmount,
+            ...(audience ? { aud: audience } : {}),
           },
           challengeSecret
         );
@@ -426,6 +341,86 @@ export function expressNano402(opts: ExpressNano402Options) {
 
       res.setHeader("PAYMENT-REQUIRED", encodePaymentRequired(paymentRequired));
       return res.status(402).json(paymentRequired);
+    } catch (err) {
+      return next(err);
+    }
+  };
+}
+
+export interface ExpressNano402SessionOptions
+  extends Omit<Nano402SessionRoutesConfig, "payTo" | "sessionSecret"> {
+  payTo: string;
+  sessionSecret: string;
+  /** One RPC URL, or several separated by commas. Ignored when rpcClient is given. */
+  rpcUrl?: string;
+}
+
+function isPlainHost(host: string | undefined): host is string {
+  return host !== undefined && /^[a-z0-9.-]+(?::\d{1,5})?$/i.test(host);
+}
+
+async function readRequestBody(req: ExpressLikeRequest): Promise<string | null> {
+  if (req.body !== undefined) {
+    return typeof req.body === "string" ? req.body : JSON.stringify(req.body);
+  }
+  const stream = req as unknown as AsyncIterable<Uint8Array | string>;
+  if (typeof stream[Symbol.asyncIterator] !== "function") return "";
+  const decoder = new TextDecoder();
+  let text = "";
+  for await (const chunk of stream) {
+    text += typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
+    if (text.length > 16_384) return null;
+  }
+  return text + decoder.decode();
+}
+
+/**
+ * Prepaid session routes for Express: GET/POST /topup, POST /topup/intent, POST /renew and
+ * GET /balance. Mount them with app.use("/api/sessions", expressNano402Sessions({...})) and give
+ * expressNano402() the same ledger and sessionSecret.
+ */
+export function expressNano402Sessions(opts: ExpressNano402SessionOptions) {
+  const { rpcUrl, ...config } = opts;
+  if (!opts.sessionSecret || isPlaceholderSecret(opts.sessionSecret)) {
+    throw new Error(PLACEHOLDER_SECRET_ERROR);
+  }
+  const routes = createNano402SessionRoutes({
+    ...config,
+    ledger: opts.ledger ?? defaultLedger(),
+    rpcClient: opts.rpcClient ?? (rpcUrl ? new HttpNanoRpcClient(rpcUrl) : undefined),
+  });
+
+  return async (
+    req: ExpressLikeRequest,
+    res: ExpressLikeResponse,
+    next: ExpressNextFunction
+  ) => {
+    try {
+      const method = (req.method ?? "GET").toUpperCase();
+      const path = (req.path ?? req.url ?? "/").split("?")[0];
+      const host = req.get?.("host") ?? getHeader(req.headers, "host");
+      const headers = new Headers();
+      for (const name of ["authorization", "content-type"]) {
+        const value = getHeader(req.headers, name);
+        if (value !== undefined) headers.set(name, value);
+      }
+      let body: string | undefined;
+      if (method === "POST") {
+        const text = await readRequestBody(req);
+        if (text === null) return res.status(413).json({ error: "Request body too large" });
+        body = text;
+      }
+      const response = await routes.fetch(
+        new Request(`http://${isPlainHost(host) ? host : "localhost"}${path}`, {
+          method,
+          headers,
+          body,
+        })
+      );
+      if (response.status === 404) return next();
+      const retryAfter = response.headers.get("Retry-After");
+      if (retryAfter) res.setHeader("Retry-After", retryAfter);
+      return res.status(response.status).json(await response.json());
     } catch (err) {
       return next(err);
     }

@@ -10,6 +10,23 @@ import type {
 export const SANDBOX_INITIAL_BALANCE_RAW =
   100_000000000000000000000000000000n;
 
+/** The only simulated account that can pay in the sandbox. */
+export const SANDBOX_ACCOUNT =
+  "nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3";
+
+/** Every sandbox payment follows this block, so its amount can be proven like on mainnet. */
+const SANDBOX_OPEN_BLOCK: NanoSignedStateBlock = {
+  type: "state",
+  account: SANDBOX_ACCOUNT,
+  previous: "0".repeat(64),
+  representative: SANDBOX_ACCOUNT,
+  balance: SANDBOX_INITIAL_BALANCE_RAW.toString(),
+  link: "0".repeat(64),
+  signature: "0".repeat(128),
+  work: "0".repeat(16),
+};
+export const SANDBOX_OPEN_BLOCK_HASH = computeStateBlockHash(SANDBOX_OPEN_BLOCK)!;
+
 const SANDBOX_MAX_BLOCKS = 256;
 const SANDBOX_BLOCK_TTL_MS = 60_000;
 const UNSIGNED_INT_RE = /^\d+$/;
@@ -48,6 +65,9 @@ export class SandboxNanoRpcClient implements NanoRpcClient {
   ): Promise<ProcessResult> {
     if (!block || block.type !== "state") {
       return { error: "Invalid sandbox block: expected state block" };
+    }
+    if (block.previous?.toUpperCase() !== SANDBOX_OPEN_BLOCK_HASH) {
+      return { error: "Fork: sandbox blocks must follow the sandbox opening block", rejected: true };
     }
     if (typeof block.balance !== "string" || !UNSIGNED_INT_RE.test(block.balance)) {
       return { error: "Invalid sandbox block balance" };
@@ -94,9 +114,20 @@ export class SandboxNanoRpcClient implements NanoRpcClient {
 
   async blockInfo(hash: string): Promise<BlockInfoResult> {
     const normalized = hash.toUpperCase();
+    if (normalized === SANDBOX_OPEN_BLOCK_HASH) {
+      return {
+        block_account: SANDBOX_ACCOUNT,
+        balance: SANDBOX_OPEN_BLOCK.balance,
+        height: "1",
+        local_timestamp: "1",
+        confirmed: "true",
+        subtype: "open",
+        contents: { ...SANDBOX_OPEN_BLOCK },
+      };
+    }
     const entry = this.blocks.get(normalized);
     if (!entry) {
-      return { error: "Sandbox block not found" };
+      return { error: "Block not found" };
     }
 
     return {

@@ -10,7 +10,7 @@ import {
   encodeBase64Json,
   xnoToRaw,
 } from "../src/x402";
-import { MERCHANT, makeValidBlock } from "./fixtures";
+import { MERCHANT, seedPayment } from "./fixtures";
 
 const SECRET = "test-session-secret-long-enough";
 const PRICE_RAW = xnoToRaw("0.0001");
@@ -92,13 +92,7 @@ describe("Nano402 prepaid sessions routes (2-step intent & anti-front-running)",
     expect(BigInt(intent1.amountRaw) > PRICE_RAW * 2n).toBe(true);
 
     // Wrong amount (missing unique raw offset) is rejected with AMOUNT_MISMATCH!
-    const { block: wrongAmtBlock, hash: wrongAmtHash } = makeValidBlock({
-      link: "1".repeat(64),
-      signature: "1".repeat(128),
-    });
-    rpc.registerValidBlock(wrongAmtHash, {
-      block: wrongAmtBlock,
-      amount: (PRICE_RAW * 2n).toString(),
+    const { block: wrongAmtBlock, hash: wrongAmtHash } = seedPayment(rpc, (PRICE_RAW * 2n).toString(), {
       local_timestamp: now.toString(),
     });
     const wrongAmtTopup = await app.request("/api/sessions/topup", {
@@ -115,13 +109,7 @@ describe("Nano402 prepaid sessions routes (2-step intent & anti-front-running)",
     );
 
     // Correct exact unique amount succeeds
-    const { block: block1, hash: hash1 } = makeValidBlock({
-      link: "2".repeat(64),
-      signature: "2".repeat(128),
-    });
-    rpc.registerValidBlock(hash1, {
-      block: block1,
-      amount: intent1.amountRaw,
+    const { block: block1, hash: hash1 } = seedPayment(rpc, intent1.amountRaw, {
       local_timestamp: now.toString(),
     });
 
@@ -187,13 +175,7 @@ describe("Nano402 prepaid sessions routes (2-step intent & anti-front-running)",
     expect(unboundRedeem.status).toBe(401);
 
     // Matching Bearer token tops up same session
-    const { block: block2, hash: hash2 } = makeValidBlock({
-      link: "3".repeat(64),
-      signature: "3".repeat(128),
-    });
-    rpc.registerValidBlock(hash2, {
-      block: block2,
-      amount: intent2.amountRaw,
+    const { block: block2, hash: hash2 } = seedPayment(rpc, intent2.amountRaw, {
       local_timestamp: now.toString(),
     });
     const topup2 = await app.request("/api/sessions/topup", {
@@ -277,10 +259,7 @@ describe("Nano402 prepaid sessions routes (2-step intent & anti-front-running)",
     });
     expect(badProof.status).toBe(400);
 
-    const { block, hash } = makeValidBlock();
-    rpc.registerValidBlock(hash, {
-      block,
-      amount: intent.amountRaw,
+    const { block, hash } = seedPayment(rpc, intent.amountRaw, {
       infoError: "RPC down",
     });
     const rpcOutage = await app.request("/api/sessions/topup", {
